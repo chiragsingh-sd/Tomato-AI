@@ -591,3 +591,68 @@ def test_truncated_stream_emits_error_and_usage_rejects_bool():
     assert not any("[DONE]" in d for d in decoded)
     last_payload = json.loads(decoded[-1].removeprefix("data: ").strip())
     assert last_payload["error"]["code"] == "upstream_stream_truncated"
+
+
+def test_adapter_url_joining_and_reject_n_not_one():
+    import asyncio
+    import httpx as _httpx
+
+    seen_urls: list[str] = []
+
+    async def _check_url(raw_url: str, expected: str, reject_n: bool = False):
+        seen_urls.clear()
+        provider = ProviderConfig(
+            name="p",
+            url=raw_url,
+            default_model="m1",
+            reject_n_not_one=reject_n,
+        )
+        adapter = OpenAICompatibleAdapter(provider)
+        await adapter._client.aclose()
+        adapter._client = _httpx.AsyncClient(
+            base_url=f"{provider.url.rstrip('/')}/",
+            transport=_httpx.MockTransport(
+                lambda req: (
+                    seen_urls.append(str(req.url)),
+                    _httpx.Response(200, json={"id": "c1", "model": "m1", "choices": []}),
+                )[1]
+            ),
+        )
+        try:
+            res = await adapter.chat_completion(
+                {"model": "auto", "messages": [{"role": "user", "content": "hi"}]},
+                resolved_model="m1",
+            )
+            assert res.status_code == 200
+            assert seen_urls == [expected]
+
+            if reject_n:
+                bad = await adapter.chat_completion(
+                    {"model": "auto", "n": 2, "messages": [{"role": "user", "content": "hi"}]},
+                    resolved_model="m1",
+                )
+                assert bad.status_code == 400
+                assert bad.error_type == "invalid_request_error"
+                assert bad.error_param == "n"
+        finally:
+            await adapter.close()
+
+    asyncio.run(
+        _check_url(
+            "https://api.groq.com/openai/v1",
+            "https://api.groq.com/openai/v1/chat/completions",
+            reject_n=True,
+        )
+    )
+    asyncio.run(
+        _check_url(
+            "https://generativelanguage.googleapis.com/v1beta/openai/",
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        )
+    )
+    asyncio.run(
+        _check_url(
+            "http://mock-a:8001/v1",
+            "http://mock-a:8001/v1/chat/completions",
+        )
+    )

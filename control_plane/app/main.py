@@ -9,6 +9,7 @@ from app.config import get_settings
 from app.db import create_pool
 from shared.keys import generate_api_key
 from shared.migrate import run_migrations
+from shared.seed_models import seed_provider_models
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logger = logging.getLogger("control_plane")
@@ -27,11 +28,13 @@ async def lifespan(app: FastAPI):
     app.state.providers = settings.providers
     app.state.db_pool = await create_pool(settings.database_url)
     applied = await run_migrations(app.state.db_pool, settings.migrations_dir)
+    seeded = await seed_provider_models(app.state.db_pool)
     logger.info(
-        "control_plane started eval_hooks_enabled=%s providers=%s migrations_applied=%s",
+        "control_plane started eval_hooks_enabled=%s providers=%s migrations_applied=%s models_seeded=%s",
         settings.eval_hooks_enabled,
         [p.name for p in app.state.providers],
         applied,
+        seeded,
     )
     try:
         yield

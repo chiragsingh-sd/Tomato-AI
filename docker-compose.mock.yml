@@ -1,0 +1,27 @@
+# Offline mock override for CI, local dev without API keys, and load tests.
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.mock.yml up --build -d
+
+services:
+  gateway:
+    environment:
+      PROVIDERS_CONFIG: '[{"name":"mock-a","url":"http://mock-a:8001/v1","default_model":"mock-a-model"},{"name":"mock-b","url":"http://mock-b:8002/v1","default_model":"mock-b-model"}]'
+      DEFAULT_PROVIDER: mock-a
+      ALLOW_MOCK_HEADERS: "true"
+      GROQ_API_KEY: ""
+      GEMINI_API_KEY: ""
+    depends_on:
+      mock-a:
+        condition: service_healthy
+      mock-b:
+        condition: service_healthy
+
+  control-plane:
+    environment:
+      PROVIDERS_CONFIG: '[{"name":"mock-a","url":"http://mock-a:8001/v1","default_model":"mock-a-model"},{"name":"mock-b","url":"http://mock-b:8002/v1","default_model":"mock-b-model"}]'
+
+  mock-a:
+    profiles: !reset []
+
+  mock-b:
+    profiles: !reset []

@@ -80,11 +80,27 @@ class OpenAICompatibleAdapter(ProviderAdapter):
 
         timeout = httpx.Timeout(timeout_seconds, connect=10.0)
         limits = httpx.Limits(max_connections=100, max_keepalive_connections=20)
+        # Trailing slash + relative "chat/completions" preserves base paths such as
+        # Groq (/openai/v1/), Gemini (/v1beta/openai/), and mocks (/v1/).
+        base_url = f"{provider.url.rstrip('/')}/"
         self._client = httpx.AsyncClient(
-            base_url=provider.url,
+            base_url=base_url,
             timeout=timeout,
             limits=limits,
         )
+
+    def _validate_provider_params(self, payload: dict[str, Any]) -> UpstreamResult | None:
+        if self.provider.reject_n_not_one and "n" in payload and payload["n"] is not None:
+            n_val = payload["n"]
+            if isinstance(n_val, bool) or not isinstance(n_val, int) or n_val != 1:
+                return UpstreamResult(
+                    status_code=400,
+                    error_type="invalid_request_error",
+                    error_code="unsupported_parameter",
+                    error_message=f"Provider '{self.provider.name}' only supports n=1.",
+                    error_param="n",
+                )
+        return None
 
     def _build_headers(self, passthrough_headers: dict[str, str] | None = None) -> dict[str, str]:
         headers: dict[str, str] = {"Content-Type": "application/json"}
@@ -144,11 +160,15 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         resolved_model: str,
         passthrough_headers: dict[str, str] | None = None,
     ) -> UpstreamResult:
+        param_err = self._validate_provider_params(payload)
+        if param_err is not None:
+            return param_err
+
         upstream_payload = self.prepare_payload(payload, resolved_model)
         headers = self._build_headers(passthrough_headers)
         try:
             resp = await self._client.post(
-                "/v1/chat/completions",
+                "chat/completions",
                 json=upstream_payload,
                 headers=headers,
             )
@@ -205,13 +225,17 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         resolved_model: str,
         passthrough_headers: dict[str, str] | None = None,
     ) -> tuple[UpstreamResult | None, AsyncIterator[bytes] | None, Callable[[], Awaitable[None]] | None]:
+        param_err = self._validate_provider_params(payload)
+        if param_err is not None:
+            return param_err, None, None
+
         upstream_payload = self.prepare_payload(payload, resolved_model)
         headers = self._build_headers(passthrough_headers)
         include_usage = _extract_include_usage(payload)
 
         req = self._client.build_request(
             "POST",
-            "/v1/chat/completions",
+            "chat/completions",
             json=upstream_payload,
             headers=headers,
         )

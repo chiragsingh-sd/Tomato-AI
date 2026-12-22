@@ -30,19 +30,18 @@ services:
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
       PROVIDERS_CONFIG: ${PROVIDERS_CONFIG}
-      DEFAULT_PROVIDER: ${DEFAULT_PROVIDER:-mock-a}
+      DEFAULT_PROVIDER: ${DEFAULT_PROVIDER:-groq}
       UPSTREAM_TIMEOUT_SECONDS: ${UPSTREAM_TIMEOUT_SECONDS:-60}
-      ALLOW_MOCK_HEADERS: "true"
+      ALLOW_MOCK_HEADERS: ${ALLOW_MOCK_HEADERS:-false}
+      # Provider API keys are passed ONLY to gateway (never control-plane, caddy, or mocks).
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
       control-plane:
-        condition: service_healthy
-      mock-a:
-        condition: service_healthy
-      mock-b:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
@@ -77,6 +76,7 @@ services:
       start_period: 5s
 
   mock-a:
+    profiles: ["mock"]
     build:
       context: ./mock_provider
       dockerfile: Dockerfile
@@ -94,6 +94,7 @@ services:
       start_period: 3s
 
   mock-b:
+    profiles: ["mock"]
     build:
       context: ./mock_provider
       dockerfile: Dockerfile

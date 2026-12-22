@@ -26,6 +26,7 @@ class UpstreamResult:
     error_type: str | None = None
     error_code: str | None = None
     error_message: str | None = None
+    error_param: str | None = None
 
 
 class ProviderAdapter(ABC):

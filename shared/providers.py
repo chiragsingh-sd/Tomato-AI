@@ -12,6 +12,7 @@ class ProviderConfig:
     reasoning_effort_default: str | None = None
     strip_fields: tuple[str, ...] = ()
     strip_message_name: bool = False
+    reject_n_not_one: bool = False
     kind: str = "openai_compat"
 
 
@@ -77,6 +78,12 @@ def parse_providers(raw: str) -> list[ProviderConfig]:
         if not isinstance(raw_strip_name, bool):
             raise ValueError(f"Provider '{name}' field 'strip_message_name' must be a boolean.")
         strip_message_name = raw_strip_name
+
+        raw_reject_n = item.get("reject_n_not_one", False)
+        if not isinstance(raw_reject_n, bool):
+            raise ValueError(f"Provider '{name}' field 'reject_n_not_one' must be a boolean.")
+        reject_n_not_one = raw_reject_n
+
         kind = str(item.get("kind") or "openai_compat").strip()
 
         providers.append(
@@ -89,6 +96,7 @@ def parse_providers(raw: str) -> list[ProviderConfig]:
                 reasoning_effort_default=reasoning_effort_default,
                 strip_fields=strip_fields,
                 strip_message_name=strip_message_name,
+                reject_n_not_one=reject_n_not_one,
                 kind=kind,
             )
         )
