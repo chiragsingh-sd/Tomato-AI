@@ -332,3 +332,94 @@ async def clear_eval_cache(request: Request) -> dict[str, str]:
         await conn.execute("DELETE FROM response_cache")
     logger.info("eval.cache.cleared")
     return {"status": "ok"}
+
+
+@app.get("/api/eval/traces")
+async def list_eval_traces(
+    request: Request,
+    team_id: int | None = None,
+    trace_id: str | None = None,
+    limit: int = 50,
+) -> dict[str, list[dict]]:
+    _require_eval_hooks(request)
+    clamped_limit = max(1, min(100, int(limit)))
+    clauses: list[str] = []
+    params: list = []
+    if team_id is not None:
+        params.append(int(team_id))
+        clauses.append(f"team_id = ${len(params)}")
+    if trace_id is not None and trace_id.strip():
+        params.append(trace_id.strip())
+        clauses.append(f"trace_id = ${len(params)}")
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(clamped_limit)
+    sql = f"""
+        SELECT
+            trace_id,
+            team_id,
+            status_code,
+            outcome,
+            requested_model,
+            provider,
+            model_id,
+            cache_status,
+            fallback_used,
+            attempts,
+            is_stream,
+            latency_ms,
+            prompt_tokens,
+            billable_output_tokens,
+            cost_inr,
+            error_code,
+            prompt_preview,
+            response_preview,
+            redacted_counts,
+            created_at
+        FROM request_traces
+        {where_sql}
+        ORDER BY created_at DESC, id DESC
+        LIMIT ${len(params)}
+    """
+    async with request.app.state.db_pool.acquire() as conn:
+        rows = await conn.fetch(sql, *params)
+
+    traces: list[dict] = []
+    for row in rows:
+        rc = row["redacted_counts"]
+        if isinstance(rc, str):
+            import json as _json
+            rc = _json.loads(rc)
+        traces.append(
+            {
+                "trace_id": row["trace_id"],
+                "team_id": row["team_id"],
+                "status_code": int(row["status_code"]),
+                "outcome": row["outcome"],
+                "requested_model": row["requested_model"],
+                "provider": row["provider"],
+                "model_id": row["model_id"],
+                "cache_status": row["cache_status"],
+                "fallback_used": bool(row["fallback_used"]),
+                "attempts": row["attempts"],
+                "is_stream": bool(row["is_stream"]),
+                "latency_ms": int(row["latency_ms"]),
+                "prompt_tokens": int(row["prompt_tokens"]),
+                "billable_output_tokens": int(row["billable_output_tokens"]),
+                "cost_inr": str(row["cost_inr"]),
+                "error_code": row["error_code"],
+                "prompt_preview": row["prompt_preview"],
+                "response_preview": row["response_preview"],
+                "redacted_counts": rc if isinstance(rc, dict) else {},
+                "created_at": row["created_at"].isoformat() if row["created_at"] else None,
+            }
+        )
+    return {"traces": traces}
+
+
+@app.delete("/api/eval/traces")
+async def clear_eval_traces(request: Request) -> dict[str, str]:
+    _require_eval_hooks(request)
+    async with request.app.state.db_pool.acquire() as conn:
+        await conn.execute("DELETE FROM request_traces")
+    logger.info("eval.traces.cleared")
+    return {"status": "ok"}

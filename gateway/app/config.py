@@ -26,6 +26,11 @@ class Settings(BaseSettings):
     cache_enabled: bool = True
     cache_ttl_seconds: int = 3600
     cache_similarity_threshold: float = 0.95
+    traces_enabled: bool = True
+    traces_stream_key: str = "tomato:traces"
+    traces_stream_maxlen: int = 10000
+    traces_include_previews: bool = True
+    traces_preview_max_chars: int = 240
     allow_mock_headers: bool = False
 
     @property

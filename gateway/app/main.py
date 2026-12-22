@@ -47,8 +47,10 @@ from app.routing import (
     filter_passthrough_headers,
     parse_allow_fallback,
 )
+from app.tracing import TraceEmitter
 from shared.keys import hash_api_key
 from shared.pricing import calculate_cost_usd, extract_billable_tokens
+from shared.redaction import extract_prompt_text, extract_response_text
 
 
 @dataclass(frozen=True)
@@ -68,6 +70,7 @@ logger = logging.getLogger("gateway")
 
 _UNSAFE_LOG_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 _STREAM_ERROR_CODES = frozenset({"upstream_stream_truncated", "upstream_stream_interrupted"})
+_STREAM_PREVIEW_BUFFER_MAX = 2048
 
 
 def _sanitize_for_log(value: str, max_len: int = 64) -> str:
@@ -113,6 +116,33 @@ def _extract_sse_error_code(sse_bytes: bytes) -> str | None:
     return None
 
 
+def _extract_sse_delta_text(sse_bytes: bytes) -> str:
+    if not sse_bytes.startswith(b"data: "):
+        return ""
+    raw = sse_bytes[6:].strip()
+    if raw == b"[DONE]":
+        return ""
+    try:
+        obj = json.loads(raw)
+    except ValueError:
+        return ""
+    if not isinstance(obj, dict):
+        return ""
+    choices = obj.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return ""
+    first = choices[0]
+    if not isinstance(first, dict):
+        return ""
+    delta = first.get("delta")
+    if not isinstance(delta, dict):
+        return ""
+    content = delta.get("content")
+    if isinstance(content, str):
+        return content
+    return ""
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = get_settings()
@@ -134,6 +164,14 @@ async def lifespan(app: FastAPI):
         similarity_threshold=settings.cache_similarity_threshold,
     )
     app.state.redis = Redis.from_url(settings.redis_url, decode_responses=True)
+    app.state.tracer = TraceEmitter(
+        app.state.redis,
+        enabled=settings.traces_enabled,
+        stream_key=settings.traces_stream_key,
+        stream_maxlen=settings.traces_stream_maxlen,
+        include_previews=settings.traces_include_previews,
+        preview_max_chars=settings.traces_preview_max_chars,
+    )
     app.state.rate_limiter = RateLimiter(app.state.redis)
     app.state.cb = CircuitBreakerStore(
         redis=app.state.redis,
@@ -263,10 +301,13 @@ async def _record_usage_ledger(
     provider_name: str,
     model_id: str,
     usage: dict[str, Any] | None,
-) -> None:
-    """Persist one usage_ledger row (deduped by UNIQUE trace_id) and increment teams.spent_inr."""
+) -> tuple[int, int, Decimal]:
+    """Persist one usage_ledger row (deduped by UNIQUE trace_id) and increment teams.spent_inr.
+
+    Returns (prompt_tokens, billable_output_tokens, cost_inr) for trace reuse.
+    """
     if not isinstance(usage, dict):
-        return
+        return (0, 0, Decimal("0"))
     try:
         tokens = extract_billable_tokens(usage)
         async with db_pool.acquire() as conn:
@@ -331,8 +372,10 @@ async def _record_usage_ledger(
                         cost_inr,
                         team_id,
                     )
+        return (tokens.prompt_tokens, tokens.billable_output_tokens, cost_inr)
     except Exception:
         logger.warning("usage.record_failed trace_id=%s team_id=%s", trace_id, team_id, exc_info=True)
+        return (0, 0, Decimal("0"))
 
 
 async def _lookup_policy(request: Request, policy_name: str):
@@ -406,8 +449,10 @@ async def list_models(request: Request):
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request):
     trace_id = str(uuid.uuid4())
+    req_start = time.monotonic()
     settings = request.app.state.settings
     cb: CircuitBreakerStore = request.app.state.cb
+    tracer: TraceEmitter = request.app.state.tracer
 
     team, auth_error = await _authenticate(request)
     if auth_error is not None or team is None:
@@ -462,11 +507,25 @@ async def chat_completions(request: Request):
             _tomato_headers(trace_id),
         )
 
+    raw_prompt_text = extract_prompt_text(payload.get("messages"))
+    req_model_for_trace = raw_model if raw_model else "auto"
+
     # Check order: RPM -> blocked_topics -> budget (before any upstream call).
     rate_limiter: RateLimiter = request.app.state.rate_limiter
     allowed, retry_after_s = await rate_limiter.check_rpm(team_id, team.rpm)
     if not allowed:
         logger.info("chat.rejected trace_id=%s team_id=%s outcome=rpm_limit", trace_id, team_id)
+        await tracer.emit_trace(
+            trace_id=trace_id,
+            team_id=team_id,
+            status_code=429,
+            outcome="rpm_limited",
+            requested_model=req_model_for_trace,
+            is_stream=raw_stream,
+            latency_ms=int((time.monotonic() - req_start) * 1000),
+            error_code="rate_limit_exceeded",
+            raw_prompt=raw_prompt_text,
+        )
         hdrs = _tomato_headers(trace_id)
         hdrs["Retry-After"] = str(max(1, retry_after_s))
         return _with_headers(
@@ -483,6 +542,17 @@ async def chat_completions(request: Request):
     if matched_topic is not None:
         # Never log prompt contents or matched user text.
         logger.info("chat.rejected trace_id=%s team_id=%s outcome=blocked_topic", trace_id, team_id)
+        await tracer.emit_trace(
+            trace_id=trace_id,
+            team_id=team_id,
+            status_code=400,
+            outcome="blocked_topic",
+            requested_model=req_model_for_trace,
+            is_stream=raw_stream,
+            latency_ms=int((time.monotonic() - req_start) * 1000),
+            error_code="content_policy_violation",
+            raw_prompt=raw_prompt_text,
+        )
         return _with_headers(
             openai_error(
                 status_code=400,
@@ -495,6 +565,17 @@ async def chat_completions(request: Request):
 
     if team.budget_inr is not None and team.spent_inr >= team.budget_inr:
         logger.info("chat.rejected trace_id=%s team_id=%s outcome=budget_exceeded", trace_id, team_id)
+        await tracer.emit_trace(
+            trace_id=trace_id,
+            team_id=team_id,
+            status_code=402,
+            outcome="budget_exceeded",
+            requested_model=req_model_for_trace,
+            is_stream=raw_stream,
+            latency_ms=int((time.monotonic() - req_start) * 1000),
+            error_code="budget_exceeded",
+            raw_prompt=raw_prompt_text,
+        )
         return _with_headers(
             openai_error(
                 status_code=402,
@@ -571,6 +652,22 @@ async def chat_completions(request: Request):
                 team_id,
                 hit.provider,
                 hit.status,
+            )
+            await tracer.emit_trace(
+                trace_id=trace_id,
+                team_id=team_id,
+                status_code=200,
+                outcome="cache_hit_semantic" if hit.status == "HIT_SEMANTIC" else "cache_hit",
+                requested_model=requested_model,
+                provider=hit.provider,
+                model_id=hit.model_id,
+                cache_status=hit.status,
+                fallback_used=False,
+                attempts="cache",
+                is_stream=False,
+                latency_ms=int((time.monotonic() - req_start) * 1000),
+                raw_prompt=raw_prompt_text,
+                raw_response=extract_response_text(hit.response_body),
             )
             return _with_headers(
                 JSONResponse(status_code=200, content=hit.response_body),
@@ -650,9 +747,12 @@ async def chat_completions(request: Request):
                     cb_state = await cb.record_success(provider.name, is_probe=is_probe)
                     attempts.append(f"{provider.name}:{result.status_code}")
                     used_fallback = fallback_used or (provider.name != first_provider_name)
+                    prompt_tokens = 0
+                    billable_output_tokens = 0
+                    cost_inr = Decimal("0")
                     if isinstance(result.body, dict):
                         usage_dict = result.body.get("usage")
-                        await _record_usage_ledger(
+                        prompt_tokens, billable_output_tokens, cost_inr = await _record_usage_ledger(
                             request.app.state.db_pool,
                             request.app.state.usd_to_inr_rate,
                             trace_id,
@@ -662,11 +762,6 @@ async def chat_completions(request: Request):
                             usage_dict,
                         )
                         if settings.cache_enabled and not cache_bypass and cache_eligible and not used_fallback:
-                            tok = (
-                                extract_billable_tokens(usage_dict)
-                                if isinstance(usage_dict, dict)
-                                else None
-                            )
                             await cache.store(
                                 team_id=team_id,
                                 scope_hash=scope_hash,
@@ -675,8 +770,8 @@ async def chat_completions(request: Request):
                                 response_body=result.body,
                                 provider=provider.name,
                                 model_id=resolved_model,
-                                prompt_tokens=tok.prompt_tokens if tok else 0,
-                                billable_output_tokens=tok.billable_output_tokens if tok else 0,
+                                prompt_tokens=prompt_tokens,
+                                billable_output_tokens=billable_output_tokens,
                             )
                     _log_attempt(
                         trace_id,
@@ -688,6 +783,25 @@ async def chat_completions(request: Request):
                         "ok",
                         latency_ms,
                         cb_state,
+                    )
+                    await tracer.emit_trace(
+                        trace_id=trace_id,
+                        team_id=team_id,
+                        status_code=result.status_code,
+                        outcome="ok",
+                        requested_model=requested_model,
+                        provider=provider.name,
+                        model_id=resolved_model,
+                        cache_status=cache_status,
+                        fallback_used=used_fallback,
+                        attempts=",".join(attempts),
+                        is_stream=False,
+                        latency_ms=int((time.monotonic() - req_start) * 1000),
+                        prompt_tokens=prompt_tokens,
+                        billable_output_tokens=billable_output_tokens,
+                        cost_inr=cost_inr,
+                        raw_prompt=raw_prompt_text,
+                        raw_response=extract_response_text(result.body),
                     )
                     resp_headers = {
                         **_tomato_headers(
@@ -717,6 +831,22 @@ async def chat_completions(request: Request):
                         "client_error",
                         latency_ms,
                         cb_state,
+                    )
+                    await tracer.emit_trace(
+                        trace_id=trace_id,
+                        team_id=team_id,
+                        status_code=result.status_code,
+                        outcome="client_error",
+                        requested_model=requested_model,
+                        provider=provider.name,
+                        model_id=resolved_model,
+                        cache_status=cache_status,
+                        fallback_used=False,
+                        attempts=",".join(attempts),
+                        is_stream=False,
+                        latency_ms=int((time.monotonic() - req_start) * 1000),
+                        error_code=result.error_code,
+                        raw_prompt=raw_prompt_text,
                     )
                     resp_headers = _tomato_headers(trace_id, provider.name, fallback=False, attempts=attempts)
                     return _with_headers(
@@ -810,6 +940,22 @@ async def chat_completions(request: Request):
                         "client_error",
                         latency_ms,
                         cb_state,
+                    )
+                    await tracer.emit_trace(
+                        trace_id=trace_id,
+                        team_id=team_id,
+                        status_code=status_code,
+                        outcome="client_error",
+                        requested_model=requested_model,
+                        provider=provider.name,
+                        model_id=resolved_model,
+                        cache_status=cache_status,
+                        fallback_used=False,
+                        attempts=",".join(attempts),
+                        is_stream=True,
+                        latency_ms=int((time.monotonic() - req_start) * 1000),
+                        error_code=error_result.error_code if error_result else None,
+                        raw_prompt=raw_prompt_text,
                     )
                     resp_headers = _tomato_headers(trace_id, provider.name, fallback=False, attempts=attempts)
                     return _with_headers(
@@ -948,6 +1094,26 @@ async def chat_completions(request: Request):
                 cb_state,
             )
 
+            stream_state: dict[str, Any] = {
+                "outcome": "stream_ok",
+                "error_code": None,
+                "preview_parts": [],
+                "preview_len": 0,
+            }
+
+            def _append_stream_preview(chunk_bytes: bytes) -> None:
+                if not settings.traces_enabled or not settings.traces_include_previews:
+                    return
+                if stream_state["preview_len"] >= _STREAM_PREVIEW_BUFFER_MAX:
+                    return
+                delta = _extract_sse_delta_text(chunk_bytes)
+                if not delta:
+                    return
+                remaining_buf = _STREAM_PREVIEW_BUFFER_MAX - stream_state["preview_len"]
+                piece = delta[:remaining_buf]
+                stream_state["preview_parts"].append(piece)
+                stream_state["preview_len"] += len(piece)
+
             async def stream_with_disconnect_guard(
                 initial_chunk: bytes = first_chunk,
                 iterator=sse_iter,
@@ -955,10 +1121,12 @@ async def chat_completions(request: Request):
                 prov_name: str = provider.name,
             ):
                 try:
+                    _append_stream_preview(initial_chunk)
                     yield initial_chunk
                     async for chunk in iterator:
                         if await request.is_disconnected():
                             # Client-initiated disconnect is NOT a provider failure.
+                            stream_state["outcome"] = "stream_disconnected"
                             logger.info(
                                 "chat.completions stream_disconnected trace_id=%s provider=%s",
                                 trace_id,
@@ -967,11 +1135,15 @@ async def chat_completions(request: Request):
                             break
                         err_code = _extract_sse_error_code(chunk)
                         if err_code in _STREAM_ERROR_CODES:
+                            stream_state["outcome"] = "stream_interrupted"
+                            stream_state["error_code"] = err_code
                             await cb.record_failure(prov_name, is_probe=False)
                             yield chunk
                             break
+                        _append_stream_preview(chunk)
                         yield chunk
                 except (asyncio.CancelledError, GeneratorExit):
+                    stream_state["outcome"] = "stream_disconnected"
                     logger.info(
                         "chat.completions stream_cancelled trace_id=%s provider=%s",
                         trace_id,
@@ -988,6 +1160,9 @@ async def chat_completions(request: Request):
                 sink=usage_sink,
                 prov_name: str = provider.name,
                 mod_id: str = resolved_model,
+                used_fb: bool = used_fallback,
+                attempts_str: str = ",".join(attempts),
+                c_status: str = cache_status,
             ) -> None:
                 nonlocal recorded_usage
                 try:
@@ -995,7 +1170,7 @@ async def chat_completions(request: Request):
                 finally:
                     if not recorded_usage:
                         recorded_usage = True
-                        await _record_usage_ledger(
+                        p_tok, o_tok, c_inr = await _record_usage_ledger(
                             request.app.state.db_pool,
                             request.app.state.usd_to_inr_rate,
                             trace_id,
@@ -1003,6 +1178,31 @@ async def chat_completions(request: Request):
                             prov_name,
                             mod_id,
                             sink.get("usage"),
+                        )
+                        stream_preview = (
+                            "".join(stream_state["preview_parts"])
+                            if stream_state["preview_parts"]
+                            else None
+                        )
+                        await tracer.emit_trace(
+                            trace_id=trace_id,
+                            team_id=team_id,
+                            status_code=200,
+                            outcome=stream_state["outcome"],
+                            requested_model=requested_model,
+                            provider=prov_name,
+                            model_id=mod_id,
+                            cache_status=c_status,
+                            fallback_used=used_fb,
+                            attempts=attempts_str,
+                            is_stream=True,
+                            latency_ms=int((time.monotonic() - req_start) * 1000),
+                            prompt_tokens=p_tok,
+                            billable_output_tokens=o_tok,
+                            cost_inr=c_inr,
+                            error_code=stream_state["error_code"],
+                            raw_prompt=raw_prompt_text,
+                            raw_response=stream_preview,
                         )
 
             stream_headers = {
@@ -1044,6 +1244,31 @@ async def chat_completions(request: Request):
         final_type = "server_error"
         final_code = "upstream_error"
         final_msg = "All upstream providers failed to complete the request."
+
+    final_outcome = (
+        "providers_unavailable"
+        if skipped_only
+        else "timeout"
+        if last_was_timeout
+        else "rate_limited"
+        if attempted_statuses and all(s == 429 for s in attempted_statuses)
+        else "upstream_error"
+    )
+    await tracer.emit_trace(
+        trace_id=trace_id,
+        team_id=team_id,
+        status_code=final_status,
+        outcome=final_outcome,
+        requested_model=requested_model,
+        provider=last_provider_name,
+        cache_status=cache_status,
+        fallback_used=fallback_used and len(candidates) > 1,
+        attempts=",".join(attempts),
+        is_stream=is_stream,
+        latency_ms=int((time.monotonic() - req_start) * 1000),
+        error_code=final_code,
+        raw_prompt=raw_prompt_text,
+    )
 
     resp_headers = _tomato_headers(
         trace_id,
