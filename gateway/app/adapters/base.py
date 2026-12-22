@@ -15,6 +15,8 @@ from typing import Any
 class NormalizedUsage:
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    reasoning_tokens: int = 0
+    billable_output_tokens: int = 0
     total_tokens: int = 0
 
 
@@ -27,6 +29,7 @@ class UpstreamResult:
     error_code: str | None = None
     error_message: str | None = None
     error_param: str | None = None
+    retry_after: str | None = None
 
 
 class ProviderAdapter(ABC):
@@ -38,6 +41,7 @@ class ProviderAdapter(ABC):
         payload: dict[str, Any],
         resolved_model: str,
         passthrough_headers: dict[str, str] | None = None,
+        request_timeout_seconds: float | None = None,
     ) -> UpstreamResult:
         """Execute a non-streaming chat completion request."""
 
@@ -47,6 +51,8 @@ class ProviderAdapter(ABC):
         payload: dict[str, Any],
         resolved_model: str,
         passthrough_headers: dict[str, str] | None = None,
+        request_timeout_seconds: float | None = None,
+        stream_read_timeout_seconds: float | None = None,
     ) -> tuple[UpstreamResult | None, AsyncIterator[bytes] | None, Callable[[], Awaitable[None]] | None]:
         """Open a streaming chat completion request.
 

@@ -10,6 +10,15 @@ services:
       ALLOW_MOCK_HEADERS: "true"
       GROQ_API_KEY: ""
       GEMINI_API_KEY: ""
+      # Fast resilience settings for deterministic offline testing.
+      CB_FAILURE_THRESHOLD: "3"
+      CB_RECOVERY_TIMEOUT_SECONDS: "2"
+      CB_PROBE_TTL_SECONDS: "5"
+      PROVIDER_REQUEST_TIMEOUT_SECONDS: "1.5"
+      PROVIDER_STREAM_READ_TIMEOUT_SECONDS: "1.5"
+      TOTAL_REQUEST_DEADLINE_SECONDS: "4.0"
+      RETRY_BASE_BACKOFF_MS: "50"
+      MAX_RETRIES_PER_PROVIDER: "1"
     depends_on:
       mock-a:
         condition: service_healthy

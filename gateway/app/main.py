@@ -3,11 +3,13 @@ from contextlib import asynccontextmanager
 import json
 import logging
 import re
+import time
 import uuid
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
+from redis.asyncio import Redis
 from starlette.background import BackgroundTask
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -15,8 +17,19 @@ from app.adapters import OpenAICompatibleAdapter, ProviderAdapter
 from app.config import get_settings
 from app.db import create_pool
 from app.errors import openai_error
+from app.resilience import (
+    CircuitBreakerStore,
+    classify_status,
+    compute_backoff_seconds,
+)
+from app.routing import (
+    build_candidate_chain,
+    build_candidates_from_policy,
+    default_chain,
+    filter_passthrough_headers,
+    parse_allow_fallback,
+)
 from shared.keys import hash_api_key
-from shared.providers import ProviderConfig
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 # Prevent httpx/httpcore from ever logging headers or URLs at debug level.
@@ -25,26 +38,26 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger("gateway")
 
 _UNSAFE_LOG_CHARS = re.compile(r"[\x00-\x1f\x7f]")
-_ALLOWED_PASSTHROUGH_HEADERS = frozenset(
-    {
-        "x-mock-delay-ms",
-        "x-mock-force-tool",
-        "x-mock-quirk",
-        "x-mock-inspect",
-    }
-)
+_STREAM_ERROR_CODES = frozenset({"upstream_stream_truncated", "upstream_stream_interrupted"})
 
 
 def _sanitize_for_log(value: str, max_len: int = 64) -> str:
     return _UNSAFE_LOG_CHARS.sub("", value)[:max_len]
 
 
-def _tomato_headers(trace_id: str, provider_name: str | None = None) -> dict[str, str]:
+def _tomato_headers(
+    trace_id: str,
+    provider_name: str | None = None,
+    fallback: bool = False,
+    attempts: list[str] | None = None,
+) -> dict[str, str]:
     headers = {"X-Tomato-Trace-Id": trace_id}
     if provider_name is not None:
         headers["X-Tomato-Provider"] = provider_name
         headers["X-Tomato-Cache"] = "MISS"
-        headers["X-Tomato-Fallback"] = "false"
+        headers["X-Tomato-Fallback"] = "true" if fallback else "false"
+    if attempts is not None:
+        headers["X-Tomato-Attempts"] = ",".join(attempts)
     return headers
 
 
@@ -54,26 +67,20 @@ def _with_headers(resp: JSONResponse, headers: dict[str, str]) -> JSONResponse:
     return resp
 
 
-def _resolve_provider_and_model(
-    requested_model: str,
-    providers: list[ProviderConfig],
-    default_provider_name: str,
-) -> tuple[ProviderConfig, str]:
-    """Select provider by exact model-owner match (or provider name), else default.
-
-    No fallback/policy logic in Stage 2A.
-    """
-    by_name = {p.name: p for p in providers}
-    if requested_model in by_name:
-        provider = by_name[requested_model]
-        return provider, provider.default_model
-
-    for provider in providers:
-        if requested_model in provider.models:
-            return provider, requested_model
-
-    default_provider = by_name[default_provider_name]
-    return default_provider, default_provider.default_model
+def _extract_sse_error_code(sse_bytes: bytes) -> str | None:
+    if not sse_bytes.startswith(b"data: "):
+        return None
+    raw = sse_bytes[6:].strip()
+    if raw == b"[DONE]":
+        return None
+    try:
+        obj = json.loads(raw)
+    except ValueError:
+        return None
+    if isinstance(obj, dict) and isinstance(obj.get("error"), dict):
+        code = obj["error"].get("code")
+        return str(code) if code is not None else "stream_error"
+    return None
 
 
 @asynccontextmanager
@@ -89,10 +96,24 @@ async def lifespan(app: FastAPI):
     app.state.settings = settings
     app.state.providers = providers
     app.state.db_pool = await create_pool(settings.database_url)
+    app.state.redis = Redis.from_url(settings.redis_url, decode_responses=True)
+    app.state.cb = CircuitBreakerStore(
+        redis=app.state.redis,
+        failure_threshold=settings.cb_failure_threshold,
+        recovery_timeout_seconds=settings.cb_recovery_timeout_seconds,
+        probe_ttl_seconds=settings.cb_probe_ttl_seconds,
+        default_cooldown_seconds=settings.rate_limit_default_cooldown_seconds,
+        max_cooldown_seconds=settings.rate_limit_max_cooldown_seconds,
+    )
 
     # One shared adapter (and underlying httpx.AsyncClient) per configured provider.
     app.state.adapters = {
-        p.name: OpenAICompatibleAdapter(p, timeout_seconds=settings.upstream_timeout_seconds)
+        p.name: OpenAICompatibleAdapter(
+            p,
+            timeout_seconds=settings.provider_request_timeout_seconds,
+            connect_timeout_seconds=settings.provider_connect_timeout_seconds,
+            stream_read_timeout_seconds=settings.provider_stream_read_timeout_seconds,
+        )
         for p in providers
     }
     logger.info(
@@ -105,6 +126,7 @@ async def lifespan(app: FastAPI):
     finally:
         for adapter in app.state.adapters.values():
             await adapter.close()
+        await app.state.redis.aclose()
         await app.state.db_pool.close()
         logger.info("gateway stopped")
 
@@ -142,40 +164,82 @@ def _extract_bearer_token(auth_header: str | None) -> str | None:
     return token or None
 
 
-async def _authenticate(request: Request) -> tuple[int | None, JSONResponse | None]:
-    """Validate Authorization Bearer token against Postgres.
+async def _authenticate(request: Request) -> tuple[int | None, str | None, JSONResponse | None]:
+    """Validate Authorization Bearer token against Postgres and return (team_id, team_policy, error).
 
     Releases the DB connection immediately so no transaction is held during upstream calls.
     Never caches misses (or hits), so newly created keys work immediately.
     """
     raw_token = _extract_bearer_token(request.headers.get("authorization"))
     if not raw_token:
-        return None, openai_error(
-            status_code=401,
-            message="Missing or invalid Authorization header.",
-            error_type="authentication_error",
-            code="invalid_api_key",
+        return (
+            None,
+            None,
+            openai_error(
+                status_code=401,
+                message="Missing or invalid Authorization header.",
+                error_type="authentication_error",
+                code="invalid_api_key",
+            ),
         )
 
     key_hash = hash_api_key(raw_token)
     async with request.app.state.db_pool.acquire() as conn:
         row = await conn.fetchrow(
             """
-            SELECT team_id
-            FROM api_keys
-            WHERE key_hash = $1 AND revoked_at IS NULL
+            SELECT ak.team_id, t.routing_policy
+            FROM api_keys ak
+            JOIN teams t ON t.id = ak.team_id
+            WHERE ak.key_hash = $1 AND ak.revoked_at IS NULL
             """,
             key_hash,
         )
 
     if row is None:
-        return None, openai_error(
-            status_code=401,
-            message="Invalid API key.",
-            error_type="authentication_error",
-            code="invalid_api_key",
+        return (
+            None,
+            None,
+            openai_error(
+                status_code=401,
+                message="Invalid API key.",
+                error_type="authentication_error",
+                code="invalid_api_key",
+            ),
         )
-    return int(row["team_id"]), None
+    return int(row["team_id"]), row["routing_policy"], None
+
+
+async def _lookup_policy(request: Request, policy_name: str):
+    async with request.app.state.db_pool.acquire() as conn:
+        return await conn.fetchrow(
+            "SELECT name, candidates FROM routing_policies WHERE name = $1",
+            policy_name,
+        )
+
+
+def _log_attempt(
+    trace_id: str,
+    team_id: int,
+    provider_name: str,
+    model: str,
+    attempt_num: int,
+    status: int | str,
+    outcome: str,
+    latency_ms: int,
+    cb_state: str,
+) -> None:
+    logger.info(
+        "chat.attempt trace_id=%s team_id=%s provider=%s model=%s attempt=%s status=%s outcome=%s latency_ms=%s cb_state=%s",
+        trace_id,
+        team_id,
+        provider_name,
+        _sanitize_for_log(model),
+        attempt_num,
+        status,
+        outcome,
+        latency_ms,
+        cb_state,
+    )
 
 
 @app.get("/health")
@@ -187,7 +251,7 @@ async def health(request: Request) -> dict[str, str]:
 
 @app.get("/v1/models")
 async def list_models(request: Request):
-    _team_id, auth_error = await _authenticate(request)
+    _team_id, _team_policy, auth_error = await _authenticate(request)
     if auth_error is not None:
         return auth_error
 
@@ -216,9 +280,20 @@ async def list_models(request: Request):
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request):
     trace_id = str(uuid.uuid4())
-    team_id, auth_error = await _authenticate(request)
-    if auth_error is not None:
+    settings = request.app.state.settings
+    cb: CircuitBreakerStore = request.app.state.cb
+
+    team_id, team_policy, auth_error = await _authenticate(request)
+    if auth_error is not None or team_id is None:
         return _with_headers(auth_error, _tomato_headers(trace_id))
+
+    try:
+        allow_fallback = parse_allow_fallback(request.headers.get("x-tomato-allow-fallback"))
+    except ValueError as exc:
+        return _with_headers(
+            openai_error(400, str(exc), error_type="invalid_request_error", param="X-Tomato-Allow-Fallback"),
+            _tomato_headers(trace_id),
+        )
 
     try:
         payload = await request.json()
@@ -237,126 +312,470 @@ async def chat_completions(request: Request):
     raw_model = payload.get("model")
     if raw_model is not None and not isinstance(raw_model, str):
         return _with_headers(
-            openai_error(
-                400,
-                "'model' must be a string.",
-                error_type="invalid_request_error",
-                param="model",
-            ),
+            openai_error(400, "'model' must be a string.", error_type="invalid_request_error", param="model"),
             _tomato_headers(trace_id),
         )
 
     raw_stream = payload.get("stream", False)
     if not isinstance(raw_stream, bool):
         return _with_headers(
-            openai_error(
-                400,
-                "'stream' must be a boolean.",
-                error_type="invalid_request_error",
-                param="stream",
-            ),
+            openai_error(400, "'stream' must be a boolean.", error_type="invalid_request_error", param="stream"),
             _tomato_headers(trace_id),
         )
 
-    requested_model = raw_model if raw_model else "auto"
-    is_stream = raw_stream
-    provider, resolved_model = _resolve_provider_and_model(
-        requested_model,
-        request.app.state.providers,
-        request.app.state.settings.default_provider,
-    )
-    adapter: ProviderAdapter = request.app.state.adapters[provider.name]
-    response_headers = _tomato_headers(trace_id, provider.name)
-
-    passthrough_headers = (
-        {
-            k: v
-            for k, v in request.headers.items()
-            if k.lower() in _ALLOWED_PASSTHROUGH_HEADERS
-        }
-        if request.app.state.settings.allow_mock_headers
-        else {}
-    )
-
-    # Never log API keys, provider keys, or message contents.
-    logger.info(
-        "chat.completions trace_id=%s team_id=%s provider=%s model=%s stream=%s",
-        trace_id,
-        team_id,
-        provider.name,
-        _sanitize_for_log(resolved_model),
-        is_stream,
-    )
-
-    if not is_stream:
-        result = await adapter.chat_completion(
-            payload=payload,
-            resolved_model=resolved_model,
-            passthrough_headers=passthrough_headers,
-        )
-        if result.error_type is not None:
+    # Resolve routing policy directly from Postgres (no stale caching) and release immediately.
+    header_policy = request.headers.get("x-tomato-policy")
+    if header_policy is not None and header_policy.strip():
+        policy_name = header_policy.strip()
+        policy_row = await _lookup_policy(request, policy_name)
+        if policy_row is None:
             return _with_headers(
                 openai_error(
-                    status_code=result.status_code,
-                    message=result.error_message or "Upstream error.",
-                    error_type=result.error_type,
-                    param=result.error_param,
-                    code=result.error_code,
+                    400,
+                    f"Unknown routing policy '{_sanitize_for_log(policy_name)}'.",
+                    error_type="invalid_request_error",
+                    param="X-Tomato-Policy",
                 ),
-                response_headers,
+                _tomato_headers(trace_id),
             )
-        merged_headers = {**response_headers, **result.headers}
-        return _with_headers(
-            JSONResponse(status_code=result.status_code, content=result.body),
-            merged_headers,
+        policy_candidates = build_candidates_from_policy(
+            policy_row["candidates"],
+            request.app.state.providers,
+            settings.default_provider,
         )
+    elif team_policy:
+        policy_row = await _lookup_policy(request, team_policy)
+        if policy_row is not None:
+            policy_candidates = build_candidates_from_policy(
+                policy_row["candidates"],
+                request.app.state.providers,
+                settings.default_provider,
+            )
+        else:
+            policy_candidates = default_chain(request.app.state.providers, settings.default_provider)
+    else:
+        policy_candidates = default_chain(request.app.state.providers, settings.default_provider)
 
-    error_result, sse_iter, close_upstream = await adapter.open_stream(
-        payload=payload,
-        resolved_model=resolved_model,
-        passthrough_headers=passthrough_headers,
+    requested_model = raw_model if raw_model else "auto"
+    is_stream = raw_stream
+    candidates = build_candidate_chain(
+        requested_model=requested_model,
+        policy_candidates=policy_candidates,
+        providers=request.app.state.providers,
+        allow_fallback=allow_fallback,
     )
-    if error_result is not None or sse_iter is None or close_upstream is None:
-        return _with_headers(
-            openai_error(
-                status_code=error_result.status_code if error_result else 502,
-                message=(error_result.error_message if error_result else None) or "Upstream error.",
-                error_type=(error_result.error_type if error_result else None) or "server_error",
-                param=error_result.error_param if error_result else None,
-                code=error_result.error_code if error_result else "upstream_error",
-            ),
-            response_headers,
-        )
+    first_provider_name = candidates[0].provider.name
 
-    async def stream_with_disconnect_guard():
-        try:
-            async for chunk in sse_iter:
-                if await request.is_disconnected():
-                    logger.info(
-                        "chat.completions stream_disconnected trace_id=%s provider=%s",
+    passthrough_headers = filter_passthrough_headers(request.headers, settings.allow_mock_headers)
+
+    deadline = time.monotonic() + settings.total_request_deadline_seconds
+    attempts: list[str] = []
+    attempted_statuses: list[int] = []
+    skipped_only = True
+    fallback_used = False
+    last_provider_name = first_provider_name
+    last_was_timeout = False
+    attempt_num = 0
+
+    for candidate in candidates:
+        provider = candidate.provider
+        resolved_model = candidate.model
+        adapter: ProviderAdapter = request.app.state.adapters[provider.name]
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.1:
+            last_was_timeout = True
+            attempts.append(f"{provider.name}:deadline")
+            break
+
+        decision = await cb.allow_request(provider.name)
+        if decision in ("cb_open", "cb_probe_busy", "cooldown"):
+            attempts.append(f"{provider.name}:{decision}")
+            fallback_used = True
+            _log_attempt(
+                trace_id,
+                team_id,
+                provider.name,
+                resolved_model,
+                attempt_num,
+                "skip",
+                decision,
+                0,
+                decision,
+            )
+            continue
+
+        skipped_only = False
+        is_probe = decision == "probe"
+        last_provider_name = provider.name
+        max_retries = 0 if is_probe else max(0, settings.max_retries_per_provider)
+
+        for retry_idx in range(max_retries + 1):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.1:
+                last_was_timeout = True
+                attempts.append(f"{provider.name}:deadline")
+                break
+
+            attempt_num += 1
+            attempt_timeout = min(settings.provider_request_timeout_seconds, remaining)
+            t0 = time.monotonic()
+
+            if not is_stream:
+                result = await adapter.chat_completion(
+                    payload=payload,
+                    resolved_model=resolved_model,
+                    passthrough_headers=passthrough_headers,
+                    request_timeout_seconds=attempt_timeout,
+                )
+                latency_ms = int((time.monotonic() - t0) * 1000)
+                status_kind = classify_status(result.status_code)
+
+                if status_kind == "ok":
+                    cb_state = await cb.record_success(provider.name, is_probe=is_probe)
+                    attempts.append(f"{provider.name}:{result.status_code}")
+                    used_fallback = fallback_used or (provider.name != first_provider_name)
+                    _log_attempt(
                         trace_id,
+                        team_id,
                         provider.name,
+                        resolved_model,
+                        attempt_num,
+                        result.status_code,
+                        "ok",
+                        latency_ms,
+                        cb_state,
+                    )
+                    resp_headers = {
+                        **_tomato_headers(trace_id, provider.name, fallback=used_fallback, attempts=attempts),
+                        **result.headers,
+                    }
+                    return _with_headers(JSONResponse(status_code=result.status_code, content=result.body), resp_headers)
+
+                if status_kind == "client_error":
+                    # Non-retryable client error: never retry, never fall back, never trip CB.
+                    if is_probe:
+                        await cb.release_probe(provider.name)
+                    cb_state = await cb.get_state(provider.name)
+                    attempts.append(f"{provider.name}:{result.status_code}")
+                    _log_attempt(
+                        trace_id,
+                        team_id,
+                        provider.name,
+                        resolved_model,
+                        attempt_num,
+                        result.status_code,
+                        "client_error",
+                        latency_ms,
+                        cb_state,
+                    )
+                    resp_headers = _tomato_headers(trace_id, provider.name, fallback=False, attempts=attempts)
+                    return _with_headers(
+                        openai_error(
+                            status_code=result.status_code,
+                            message=result.error_message or "Request rejected by upstream provider.",
+                            error_type=result.error_type or "invalid_request_error",
+                            param=result.error_param,
+                            code=result.error_code,
+                        ),
+                        resp_headers,
+                    )
+
+                if status_kind == "rate_limit":
+                    cooldown_s = await cb.record_rate_limit(
+                        provider.name,
+                        result.retry_after,
+                        is_probe=is_probe,
+                    )
+                    cb_state = await cb.get_state(provider.name)
+                    attempts.append(f"{provider.name}:429")
+                    attempted_statuses.append(429)
+                    last_was_timeout = False
+                    fallback_used = True
+                    _log_attempt(
+                        trace_id,
+                        team_id,
+                        provider.name,
+                        resolved_model,
+                        attempt_num,
+                        429,
+                        f"cooldown_{cooldown_s}s",
+                        latency_ms,
+                        cb_state,
+                    )
+                    break  # 0 retries on 429; immediately fall back.
+
+                # Transient failure
+                cb_state, _ = await cb.record_failure(provider.name, is_probe=is_probe)
+                is_timeout = result.error_code == "upstream_timeout" or result.status_code == 504
+                last_was_timeout = is_timeout
+                outcome = "timeout" if is_timeout else str(result.status_code)
+                attempts.append(f"{provider.name}:{outcome}")
+                attempted_statuses.append(result.status_code)
+                _log_attempt(
+                    trace_id,
+                    team_id,
+                    provider.name,
+                    resolved_model,
+                    attempt_num,
+                    result.status_code,
+                    outcome,
+                    latency_ms,
+                    cb_state,
+                )
+                if not is_probe and retry_idx < max_retries:
+                    backoff = compute_backoff_seconds(settings.retry_base_backoff_ms, retry_idx)
+                    if (deadline - time.monotonic()) >= backoff + 0.25:
+                        await asyncio.sleep(backoff)
+                        continue
+                fallback_used = True
+                break
+
+            # --- Streaming path: peek first SSE chunk before committing ---
+            error_result, sse_iter, close_upstream = await adapter.open_stream(
+                payload=payload,
+                resolved_model=resolved_model,
+                passthrough_headers=passthrough_headers,
+                request_timeout_seconds=attempt_timeout,
+                stream_read_timeout_seconds=settings.provider_stream_read_timeout_seconds,
+            )
+            if error_result is not None or sse_iter is None or close_upstream is None:
+                latency_ms = int((time.monotonic() - t0) * 1000)
+                status_code = error_result.status_code if error_result else 502
+                status_kind = classify_status(status_code)
+
+                if status_kind == "client_error":
+                    if is_probe:
+                        await cb.release_probe(provider.name)
+                    cb_state = await cb.get_state(provider.name)
+                    attempts.append(f"{provider.name}:{status_code}")
+                    _log_attempt(
+                        trace_id,
+                        team_id,
+                        provider.name,
+                        resolved_model,
+                        attempt_num,
+                        status_code,
+                        "client_error",
+                        latency_ms,
+                        cb_state,
+                    )
+                    resp_headers = _tomato_headers(trace_id, provider.name, fallback=False, attempts=attempts)
+                    return _with_headers(
+                        openai_error(
+                            status_code=status_code,
+                            message=(error_result.error_message if error_result else None) or "Request rejected.",
+                            error_type=(error_result.error_type if error_result else None) or "invalid_request_error",
+                            param=error_result.error_param if error_result else None,
+                            code=error_result.error_code if error_result else None,
+                        ),
+                        resp_headers,
+                    )
+
+                if status_kind == "rate_limit":
+                    cooldown_s = await cb.record_rate_limit(
+                        provider.name,
+                        error_result.retry_after if error_result else None,
+                        is_probe=is_probe,
+                    )
+                    cb_state = await cb.get_state(provider.name)
+                    attempts.append(f"{provider.name}:429")
+                    attempted_statuses.append(429)
+                    last_was_timeout = False
+                    fallback_used = True
+                    _log_attempt(
+                        trace_id,
+                        team_id,
+                        provider.name,
+                        resolved_model,
+                        attempt_num,
+                        429,
+                        f"cooldown_{cooldown_s}s",
+                        latency_ms,
+                        cb_state,
                     )
                     break
-                yield chunk
-        except (asyncio.CancelledError, GeneratorExit):
-            logger.info(
-                "chat.completions stream_cancelled trace_id=%s provider=%s",
-                trace_id,
-                provider.name,
-            )
-            raise
-        finally:
-            await close_upstream()
 
-    stream_headers = {
-        **response_headers,
-        "Cache-Control": "no-cache",
-        "X-Accel-Buffering": "no",
-    }
-    return StreamingResponse(
-        stream_with_disconnect_guard(),
-        media_type="text/event-stream",
-        headers=stream_headers,
-        background=BackgroundTask(close_upstream),
+                cb_state, _ = await cb.record_failure(provider.name, is_probe=is_probe)
+                is_timeout = (error_result is not None and error_result.error_code == "upstream_timeout") or status_code == 504
+                last_was_timeout = is_timeout
+                outcome = "timeout" if is_timeout else str(status_code)
+                attempts.append(f"{provider.name}:{outcome}")
+                attempted_statuses.append(status_code)
+                _log_attempt(
+                    trace_id,
+                    team_id,
+                    provider.name,
+                    resolved_model,
+                    attempt_num,
+                    status_code,
+                    outcome,
+                    latency_ms,
+                    cb_state,
+                )
+                if not is_probe and retry_idx < max_retries:
+                    backoff = compute_backoff_seconds(settings.retry_base_backoff_ms, retry_idx)
+                    if (deadline - time.monotonic()) >= backoff + 0.25:
+                        await asyncio.sleep(backoff)
+                        continue
+                fallback_used = True
+                break
+
+            # Peek the first chunk under the remaining TTFB budget.
+            peek_budget = max(0.1, min(settings.provider_request_timeout_seconds, deadline - time.monotonic()))
+            try:
+                first_chunk = await asyncio.wait_for(sse_iter.__anext__(), timeout=peek_budget)
+            except (asyncio.TimeoutError, StopAsyncIteration) as exc:
+                await close_upstream()
+                latency_ms = int((time.monotonic() - t0) * 1000)
+                cb_state, _ = await cb.record_failure(provider.name, is_probe=is_probe)
+                is_timeout = isinstance(exc, asyncio.TimeoutError)
+                last_was_timeout = is_timeout
+                outcome = "timeout" if is_timeout else "drop_before_first"
+                attempts.append(f"{provider.name}:{outcome}")
+                attempted_statuses.append(504 if is_timeout else 502)
+                _log_attempt(
+                    trace_id,
+                    team_id,
+                    provider.name,
+                    resolved_model,
+                    attempt_num,
+                    504 if is_timeout else 502,
+                    outcome,
+                    latency_ms,
+                    cb_state,
+                )
+                if not is_probe and retry_idx < max_retries:
+                    backoff = compute_backoff_seconds(settings.retry_base_backoff_ms, retry_idx)
+                    if (deadline - time.monotonic()) >= backoff + 0.25:
+                        await asyncio.sleep(backoff)
+                        continue
+                fallback_used = True
+                break
+
+            first_err_code = _extract_sse_error_code(first_chunk)
+            if first_err_code in _STREAM_ERROR_CODES:
+                await close_upstream()
+                latency_ms = int((time.monotonic() - t0) * 1000)
+                cb_state, _ = await cb.record_failure(provider.name, is_probe=is_probe)
+                last_was_timeout = False
+                attempts.append(f"{provider.name}:drop_before_first")
+                attempted_statuses.append(502)
+                _log_attempt(
+                    trace_id,
+                    team_id,
+                    provider.name,
+                    resolved_model,
+                    attempt_num,
+                    502,
+                    "drop_before_first",
+                    latency_ms,
+                    cb_state,
+                )
+                if not is_probe and retry_idx < max_retries:
+                    backoff = compute_backoff_seconds(settings.retry_base_backoff_ms, retry_idx)
+                    if (deadline - time.monotonic()) >= backoff + 0.25:
+                        await asyncio.sleep(backoff)
+                        continue
+                fallback_used = True
+                break
+
+            # Valid first chunk received — commit to this provider!
+            latency_ms = int((time.monotonic() - t0) * 1000)
+            cb_state = await cb.record_success(provider.name, is_probe=is_probe)
+            attempts.append(f"{provider.name}:200")
+            used_fallback = fallback_used or (provider.name != first_provider_name)
+            _log_attempt(
+                trace_id,
+                team_id,
+                provider.name,
+                resolved_model,
+                attempt_num,
+                200,
+                "stream_commit",
+                latency_ms,
+                cb_state,
+            )
+
+            async def stream_with_disconnect_guard(
+                initial_chunk: bytes = first_chunk,
+                iterator=sse_iter,
+                closer=close_upstream,
+                prov_name: str = provider.name,
+            ):
+                try:
+                    yield initial_chunk
+                    async for chunk in iterator:
+                        if await request.is_disconnected():
+                            # Client-initiated disconnect is NOT a provider failure.
+                            logger.info(
+                                "chat.completions stream_disconnected trace_id=%s provider=%s",
+                                trace_id,
+                                prov_name,
+                            )
+                            break
+                        err_code = _extract_sse_error_code(chunk)
+                        if err_code in _STREAM_ERROR_CODES:
+                            await cb.record_failure(prov_name, is_probe=False)
+                            yield chunk
+                            break
+                        yield chunk
+                except (asyncio.CancelledError, GeneratorExit):
+                    logger.info(
+                        "chat.completions stream_cancelled trace_id=%s provider=%s",
+                        trace_id,
+                        prov_name,
+                    )
+                    raise
+                finally:
+                    await closer()
+
+            stream_headers = {
+                **_tomato_headers(trace_id, provider.name, fallback=used_fallback, attempts=attempts),
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            }
+            return StreamingResponse(
+                stream_with_disconnect_guard(),
+                media_type="text/event-stream",
+                headers=stream_headers,
+                background=BackgroundTask(close_upstream),
+            )
+
+    # All candidates failed or were skipped.
+    if skipped_only:
+        final_status = 503
+        final_type = "server_error"
+        final_code = "providers_unavailable"
+        final_msg = "All upstream providers are currently unavailable (circuit open or cooling down)."
+    elif last_was_timeout:
+        final_status = 504
+        final_type = "server_error"
+        final_code = "upstream_timeout"
+        final_msg = "All upstream providers timed out before the request deadline."
+    elif attempted_statuses and all(s == 429 for s in attempted_statuses):
+        final_status = 429
+        final_type = "rate_limit_error"
+        final_code = "rate_limit_exceeded"
+        final_msg = "All upstream providers are rate limited."
+    else:
+        final_status = 502
+        final_type = "server_error"
+        final_code = "upstream_error"
+        final_msg = "All upstream providers failed to complete the request."
+
+    resp_headers = _tomato_headers(
+        trace_id,
+        last_provider_name,
+        fallback=fallback_used and len(candidates) > 1,
+        attempts=attempts,
+    )
+    return _with_headers(
+        openai_error(
+            status_code=final_status,
+            message=final_msg,
+            error_type=final_type,
+            code=final_code,
+        ),
+        resp_headers,
     )

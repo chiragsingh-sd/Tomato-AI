@@ -17,6 +17,7 @@ if str(REPO_ROOT / "gateway") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "gateway"))
 
 from shared.providers import ProviderConfig, parse_providers  # noqa: E402
+from shared.pricing import calculate_cost_usd, extract_billable_tokens  # noqa: E402
 from app.adapters.openai_compat import OpenAICompatibleAdapter, _sanitize_usage  # noqa: E402
 
 BASE_URL = os.getenv("TEST_BASE_URL", "http://127.0.0.1:8080").rstrip("/")
@@ -608,6 +609,7 @@ def test_adapter_url_joining_and_reject_n_not_one():
             reject_n_not_one=reject_n,
         )
         adapter = OpenAICompatibleAdapter(provider)
+        assert str(adapter._client.base_url) == f"{raw_url.rstrip('/')}/"
         await adapter._client.aclose()
         adapter._client = _httpx.AsyncClient(
             base_url=f"{provider.url.rstrip('/')}/",
@@ -656,3 +658,107 @@ def test_adapter_url_joining_and_reject_n_not_one():
             "http://mock-a:8001/v1/chat/completions",
         )
     )
+
+
+def test_pricing_bills_gemini_hidden_thinking_tokens_as_output():
+    from decimal import Decimal
+
+    # Observed Gemini OpenAI-compat tool-call usage (omits completion_tokens_details):
+    # 178 - 69 - 25 = 84 hidden thinking tokens billed at output rate.
+    gemini_tool_usage = {"prompt_tokens": 69, "completion_tokens": 25, "total_tokens": 178}
+    tokens = extract_billable_tokens(gemini_tool_usage)
+    assert tokens.prompt_tokens == 69
+    assert tokens.visible_completion_tokens == 25
+    assert tokens.reasoning_tokens == 84
+    assert tokens.billable_output_tokens == 109
+    assert tokens.total_tokens == 178
+
+    # gemini-3.1-flash-lite: $0.25/1M input, $1.50/1M output
+    cost = calculate_cost_usd(gemini_tool_usage, "0.25", "1.50")
+    expected = (Decimal(69) * Decimal("0.25") + Decimal(109) * Decimal("1.50")) / Decimal("1000000")
+    assert cost == expected
+    # Must be strictly greater than billing only visible completion_tokens (25)
+    naive_cost = (Decimal(69) * Decimal("0.25") + Decimal(25) * Decimal("1.50")) / Decimal("1000000")
+    assert cost > naive_cost
+
+    # Raw captured Gemini non-stream usage: prompt=8, completion=1, total=132 -> 123 thinking tokens
+    gemini_raw = {"prompt_tokens": 8, "completion_tokens": 1, "total_tokens": 132}
+    raw_tokens = extract_billable_tokens(gemini_raw)
+    assert raw_tokens.reasoning_tokens == 123
+    assert raw_tokens.billable_output_tokens == 124
+
+    # Groq (no hidden tokens): prompt=78, completion=20, total=98
+    groq_tokens = extract_billable_tokens({"prompt_tokens": 78, "completion_tokens": 20, "total_tokens": 98})
+    assert groq_tokens.reasoning_tokens == 0
+    assert groq_tokens.billable_output_tokens == 20
+
+    # Provider that nests reasoning_tokens inside completion_tokens: never double-count.
+    openai_reasoning = {
+        "prompt_tokens": 10,
+        "completion_tokens": 100,
+        "total_tokens": 110,
+        "completion_tokens_details": {"reasoning_tokens": 80},
+    }
+    oai_tokens = extract_billable_tokens(openai_reasoning)
+    assert oai_tokens.reasoning_tokens == 80
+    assert oai_tokens.billable_output_tokens == 100
+    assert oai_tokens.total_tokens == 110
+
+    # _sanitize_usage preserves valid reasoning_tokens details and ignores bools
+    assert _sanitize_usage(openai_reasoning) == {
+        "prompt_tokens": 10,
+        "completion_tokens": 100,
+        "total_tokens": 110,
+        "completion_tokens_details": {"reasoning_tokens": 80},
+    }
+    assert _sanitize_usage(
+        {
+            "prompt_tokens": 10,
+            "completion_tokens": 100,
+            "total_tokens": 110,
+            "completion_tokens_details": {"reasoning_tokens": True},
+        }
+    ) == {"prompt_tokens": 10, "completion_tokens": 100, "total_tokens": 110}
+
+
+def test_non_dict_upstream_json_returns_502():
+    import asyncio
+    import httpx as _httpx
+
+    async def _run():
+        provider = ProviderConfig(name="arr", url="http://mock.local/v1", default_model="arr-m")
+        adapter = OpenAICompatibleAdapter(provider)
+        await adapter._client.aclose()
+        adapter._client = _httpx.AsyncClient(
+            base_url="http://mock.local/v1/",
+            transport=_httpx.MockTransport(
+                lambda _req: _httpx.Response(200, json=["not", "a", "dict"])
+            ),
+        )
+        try:
+            return await adapter.chat_completion(
+                {"model": "auto", "messages": [{"role": "user", "content": "hi"}]},
+                resolved_model="arr-m",
+            )
+        finally:
+            await adapter.close()
+
+    res = asyncio.run(_run())
+    assert res.status_code == 502
+    assert res.error_type == "server_error"
+    assert res.error_code == "upstream_error"
+
+
+def test_allow_mock_headers_false_blocks_x_mock_headers():
+    from app.routing import filter_passthrough_headers
+
+    incoming = {
+        "x-mock-fail-map": "mock-a=503",
+        "x-mock-delay-ms": "200",
+        "authorization": "Bearer tmt_secret",
+    }
+    assert filter_passthrough_headers(incoming, allow_mock_headers=False) == {}
+    assert filter_passthrough_headers(incoming, allow_mock_headers=True) == {
+        "x-mock-fail-map": "mock-a=503",
+        "x-mock-delay-ms": "200",
+    }

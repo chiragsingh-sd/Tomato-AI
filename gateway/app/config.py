@@ -7,9 +7,21 @@ from shared.providers import ProviderConfig, parse_providers
 
 class Settings(BaseSettings):
     database_url: str
+    redis_url: str = "redis://redis:6379/0"
     providers_config: str
     default_provider: str = "mock-a"
     upstream_timeout_seconds: float = 60.0
+    provider_connect_timeout_seconds: float = 5.0
+    provider_request_timeout_seconds: float = 15.0
+    provider_stream_read_timeout_seconds: float = 30.0
+    total_request_deadline_seconds: float = 30.0
+    max_retries_per_provider: int = 1
+    retry_base_backoff_ms: int = 150
+    cb_failure_threshold: int = 3
+    cb_recovery_timeout_seconds: int = 30
+    cb_probe_ttl_seconds: int = 15
+    rate_limit_default_cooldown_seconds: int = 10
+    rate_limit_max_cooldown_seconds: int = 60
     allow_mock_headers: bool = False
 
     @property

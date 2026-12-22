@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 import codecs
 import json
@@ -22,7 +23,7 @@ def _extract_include_usage(payload: dict[str, Any]) -> bool:
     return False
 
 
-def _sanitize_usage(raw_usage: Any) -> dict[str, int] | None:
+def _sanitize_usage(raw_usage: Any) -> dict[str, Any] | None:
     if not isinstance(raw_usage, dict):
         return None
     prompt_tokens = raw_usage.get("prompt_tokens")
@@ -33,11 +34,17 @@ def _sanitize_usage(raw_usage: Any) -> dict[str, int] | None:
         for v in (prompt_tokens, completion_tokens, total_tokens)
     ):
         return None
-    return {
+    sanitized: dict[str, Any] = {
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
         "total_tokens": total_tokens,
     }
+    details = raw_usage.get("completion_tokens_details")
+    if isinstance(details, dict):
+        rt = details.get("reasoning_tokens")
+        if isinstance(rt, int) and not isinstance(rt, bool) and rt >= 0:
+            sanitized["completion_tokens_details"] = {"reasoning_tokens": rt}
+    return sanitized
 
 
 def _sse_bytes(obj: dict[str, Any]) -> bytes:
@@ -65,8 +72,17 @@ async def _iter_sse_data_lines(byte_stream: AsyncIterator[bytes]) -> AsyncIterat
 class OpenAICompatibleAdapter(ProviderAdapter):
     """Adapter for OpenAI-compatible chat completions endpoints."""
 
-    def __init__(self, provider: ProviderConfig, timeout_seconds: float = 60.0) -> None:
+    def __init__(
+        self,
+        provider: ProviderConfig,
+        timeout_seconds: float = 60.0,
+        connect_timeout_seconds: float = 5.0,
+        stream_read_timeout_seconds: float = 30.0,
+    ) -> None:
         self.provider = provider
+        self._default_timeout = timeout_seconds
+        self._connect_timeout = connect_timeout_seconds
+        self._stream_read_timeout = stream_read_timeout_seconds
         self._api_key: str | None = None
 
         if provider.api_key_env:
@@ -78,7 +94,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                 )
             self._api_key = key
 
-        timeout = httpx.Timeout(timeout_seconds, connect=10.0)
+        timeout = httpx.Timeout(timeout_seconds, connect=connect_timeout_seconds)
         limits = httpx.Limits(max_connections=100, max_keepalive_connections=20)
         # Trailing slash + relative "chat/completions" preserves base paths such as
         # Groq (/openai/v1/), Gemini (/v1beta/openai/), and mocks (/v1/).
@@ -159,6 +175,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         payload: dict[str, Any],
         resolved_model: str,
         passthrough_headers: dict[str, str] | None = None,
+        request_timeout_seconds: float | None = None,
     ) -> UpstreamResult:
         param_err = self._validate_provider_params(payload)
         if param_err is not None:
@@ -166,11 +183,27 @@ class OpenAICompatibleAdapter(ProviderAdapter):
 
         upstream_payload = self.prepare_payload(payload, resolved_model)
         headers = self._build_headers(passthrough_headers)
+        req_timeout = request_timeout_seconds or self._default_timeout
+        timeout = httpx.Timeout(
+            connect=min(self._connect_timeout, req_timeout),
+            read=req_timeout,
+            write=req_timeout,
+            pool=min(self._connect_timeout, req_timeout),
+        )
         try:
             resp = await self._client.post(
                 "chat/completions",
                 json=upstream_payload,
                 headers=headers,
+                timeout=timeout,
+            )
+        except httpx.TimeoutException:
+            logger.warning("upstream request timeout provider=%s", self.provider.name)
+            return UpstreamResult(
+                status_code=504,
+                error_type="server_error",
+                error_code="upstream_timeout",
+                error_message=f"Upstream provider '{self.provider.name}' timed out.",
             )
         except httpx.HTTPError:
             logger.warning("upstream request failed provider=%s", self.provider.name)
@@ -188,6 +221,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                 error_type=err_type,
                 error_code=err_code,
                 error_message=err_msg,
+                retry_after=resp.headers.get("retry-after"),
             )
 
         try:
@@ -224,6 +258,8 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         payload: dict[str, Any],
         resolved_model: str,
         passthrough_headers: dict[str, str] | None = None,
+        request_timeout_seconds: float | None = None,
+        stream_read_timeout_seconds: float | None = None,
     ) -> tuple[UpstreamResult | None, AsyncIterator[bytes] | None, Callable[[], Awaitable[None]] | None]:
         param_err = self._validate_provider_params(payload)
         if param_err is not None:
@@ -233,14 +269,39 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         headers = self._build_headers(passthrough_headers)
         include_usage = _extract_include_usage(payload)
 
+        req_timeout = request_timeout_seconds or self._default_timeout
+        read_timeout = stream_read_timeout_seconds or self._stream_read_timeout
+        timeout = httpx.Timeout(
+            connect=min(self._connect_timeout, req_timeout),
+            read=read_timeout,
+            write=req_timeout,
+            pool=min(self._connect_timeout, req_timeout),
+        )
+
         req = self._client.build_request(
             "POST",
             "chat/completions",
             json=upstream_payload,
             headers=headers,
+            timeout=timeout,
         )
         try:
-            resp = await self._client.send(req, stream=True)
+            resp = await asyncio.wait_for(
+                self._client.send(req, stream=True),
+                timeout=req_timeout,
+            )
+        except (httpx.TimeoutException, asyncio.TimeoutError):
+            logger.warning("upstream stream timeout provider=%s", self.provider.name)
+            return (
+                UpstreamResult(
+                    status_code=504,
+                    error_type="server_error",
+                    error_code="upstream_timeout",
+                    error_message=f"Upstream provider '{self.provider.name}' timed out.",
+                ),
+                None,
+                None,
+            )
         except httpx.HTTPError:
             logger.warning("upstream stream failed provider=%s", self.provider.name)
             return (
@@ -255,6 +316,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             )
 
         if resp.status_code >= 400:
+            retry_after = resp.headers.get("retry-after")
             await resp.aclose()
             err_type, err_code, err_msg = self.normalize_error(resp.status_code, self.provider.name)
             return (
@@ -263,6 +325,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                     error_type=err_type,
                     error_code=err_code,
                     error_message=err_msg,
+                    retry_after=retry_after,
                 ),
                 None,
                 None,
@@ -280,66 +343,80 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             saw_tool_call = False
             saw_done = False
             saw_finish_reason = False
-            latest_usage: dict[str, int] | None = None
+            latest_usage: dict[str, Any] | None = None
             last_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
             last_created = int(time.time())
 
             try:
-                async for data_str in _iter_sse_data_lines(resp.aiter_bytes()):
-                    if data_str == "[DONE]":
-                        saw_done = True
-                        break
-                    try:
-                        chunk = json.loads(data_str)
-                    except ValueError:
-                        continue
-                    if not isinstance(chunk, dict):
-                        continue
-
-                    # Track metadata for a possible final usage chunk.
-                    if isinstance(chunk.get("id"), str):
-                        last_id = chunk["id"]
-                    if isinstance(chunk.get("created"), int) and not isinstance(chunk.get("created"), bool):
-                        last_created = chunk["created"]
-
-                    # Always report the actual upstream model served.
-                    chunk["model"] = resolved_model
-
-                    # Never accumulate/sum usage — keep only the latest non-null object.
-                    chunk_usage = _sanitize_usage(chunk.pop("usage", None))
-                    if chunk_usage is not None:
-                        latest_usage = chunk_usage
-
-                    choices = chunk.get("choices")
-                    if not isinstance(choices, list):
-                        continue
-
-                    # Skip pure-usage chunks from upstream; we emit at most one at the end.
-                    if len(choices) == 0:
-                        continue
-
-                    for choice in choices:
-                        if not isinstance(choice, dict):
+                try:
+                    async for data_str in _iter_sse_data_lines(resp.aiter_bytes()):
+                        if data_str == "[DONE]":
+                            saw_done = True
+                            break
+                        try:
+                            chunk = json.loads(data_str)
+                        except ValueError:
                             continue
-                        delta = choice.get("delta")
-                        if isinstance(delta, dict):
-                            tool_calls = delta.get("tool_calls")
-                            if isinstance(tool_calls, list) and tool_calls:
-                                saw_tool_call = True
-                                for idx, tc in enumerate(tool_calls):
-                                    if isinstance(tc, dict):
-                                        tc_idx = tc.get("index")
-                                        if not isinstance(tc_idx, int) or isinstance(tc_idx, bool):
-                                            tc["index"] = idx
+                        if not isinstance(chunk, dict):
+                            continue
 
-                        finish_reason = choice.get("finish_reason")
-                        if finish_reason is not None:
-                            saw_finish_reason = True
-                        # Gemini quirk: terminal chunk may say "stop" even after tool_calls.
-                        if saw_tool_call and finish_reason == "stop":
-                            choice["finish_reason"] = "tool_calls"
+                        # Track metadata for a possible final usage chunk.
+                        if isinstance(chunk.get("id"), str):
+                            last_id = chunk["id"]
+                        if isinstance(chunk.get("created"), int) and not isinstance(chunk.get("created"), bool):
+                            last_created = chunk["created"]
 
-                    yield _sse_bytes(chunk)
+                        # Always report the actual upstream model served.
+                        chunk["model"] = resolved_model
+
+                        # Never accumulate/sum usage — keep only the latest non-null object.
+                        chunk_usage = _sanitize_usage(chunk.pop("usage", None))
+                        if chunk_usage is not None:
+                            latest_usage = chunk_usage
+
+                        choices = chunk.get("choices")
+                        if not isinstance(choices, list):
+                            continue
+
+                        # Skip pure-usage chunks from upstream; we emit at most one at the end.
+                        if len(choices) == 0:
+                            continue
+
+                        for choice in choices:
+                            if not isinstance(choice, dict):
+                                continue
+                            delta = choice.get("delta")
+                            if isinstance(delta, dict):
+                                tool_calls = delta.get("tool_calls")
+                                if isinstance(tool_calls, list) and tool_calls:
+                                    saw_tool_call = True
+                                    for idx, tc in enumerate(tool_calls):
+                                        if isinstance(tc, dict):
+                                            tc_idx = tc.get("index")
+                                            if not isinstance(tc_idx, int) or isinstance(tc_idx, bool):
+                                                tc["index"] = idx
+
+                            finish_reason = choice.get("finish_reason")
+                            if finish_reason is not None:
+                                saw_finish_reason = True
+                            # Gemini quirk: terminal chunk may say "stop" even after tool_calls.
+                            if saw_tool_call and finish_reason == "stop":
+                                choice["finish_reason"] = "tool_calls"
+
+                        yield _sse_bytes(chunk)
+                except (httpx.HTTPError, asyncio.TimeoutError):
+                    logger.warning("upstream stream interrupted provider=%s", self.provider.name)
+                    yield _sse_bytes(
+                        {
+                            "error": {
+                                "message": "Upstream stream interrupted.",
+                                "type": "server_error",
+                                "param": None,
+                                "code": "upstream_stream_interrupted",
+                            }
+                        }
+                    )
+                    return
 
                 if not saw_done and not saw_finish_reason:
                     logger.warning("upstream stream truncated provider=%s", self.provider.name)

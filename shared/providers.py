@@ -45,7 +45,8 @@ def parse_providers(raw: str) -> list[ProviderConfig]:
         raw_default_model = item.get("default_model")
         raw_models = item.get("models")
         if raw_models is None:
-            default_model = str(raw_default_model or f"{name}-model").strip()
+            stripped_default = str(raw_default_model).strip() if raw_default_model is not None else ""
+            default_model = stripped_default or f"{name}-model"
             models = (default_model,)
         elif isinstance(raw_models, list) and raw_models:
             models = tuple(str(m).strip() for m in raw_models if str(m).strip())

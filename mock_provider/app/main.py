@@ -84,6 +84,20 @@ def _parse_delay_ms(request: Request) -> int:
     return max(0, min(val, 2000))
 
 
+def _parse_fail_action(request: Request) -> str | None:
+    """Return fault action targeting PROVIDER_NAME from X-Mock-Fail-Map, else None."""
+    raw = request.headers.get("x-mock-fail-map", "").strip()
+    if not raw:
+        return None
+    for part in raw.split(","):
+        if "=" not in part:
+            continue
+        target, action = part.split("=", 1)
+        if target.strip() == PROVIDER_NAME:
+            return action.strip()
+    return None
+
+
 def _pick_tool_name(payload: dict[str, Any], request: Request, last_user: str) -> str | None:
     tools = payload.get("tools")
     if not isinstance(tools, list) or not tools:
@@ -135,6 +149,54 @@ async def chat_completions(request: Request):
     if "tmt_" in auth_header:
         _STATS["saw_tomato_key_count"] += 1
 
+    fail_action = _parse_fail_action(request)
+    if fail_action is not None:
+        logger.info("chat.completions fault_injected provider=%s action=%s", PROVIDER_NAME, fail_action)
+        if fail_action == "timeout":
+            await asyncio.sleep(5.0)
+        elif fail_action.startswith("429"):
+            retry_after = "2"
+            if ":" in fail_action:
+                retry_after = fail_action.split(":", 1)[1].strip() or "2"
+            return JSONResponse(
+                status_code=429,
+                content={"error": {"message": "Mock rate limit", "type": "rate_limit_error"}},
+                headers={"Retry-After": retry_after},
+            )
+        elif fail_action in ("400", "401", "403", "404", "422", "500", "502", "503", "504"):
+            code = int(fail_action)
+            return JSONResponse(
+                status_code=code,
+                content={"error": {"message": f"Mock HTTP {code}", "type": "mock_error"}},
+            )
+        elif fail_action == "drop-before-first":
+            async def _empty_stream():
+                if False:
+                    yield ""
+            return StreamingResponse(_empty_stream(), media_type="text/event-stream")
+        elif fail_action == "drop-mid-stream":
+            async def _mid_drop_stream():
+                completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
+                created = int(time.time())
+                yield _sse_line(
+                    {
+                        "id": completion_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": MODEL_NAME,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"role": "assistant", "content": "partial"},
+                                "finish_reason": None,
+                            }
+                        ],
+                    }
+                )
+                await asyncio.sleep(0.05)
+                raise RuntimeError("mock mid-stream drop")
+            return StreamingResponse(_mid_drop_stream(), media_type="text/event-stream")
+
     payload = await request.json()
     messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
     echo_text = _extract_last_user_message(messages)
@@ -162,6 +224,8 @@ async def chat_completions(request: Request):
     )
 
     if not is_stream:
+        if delay_ms > 0:
+            await asyncio.sleep(delay_ms / 1000.0)
         if tool_name is not None:
             args_json = json.dumps({"echo": echo_text, "provider": PROVIDER_NAME})
             content_body = {

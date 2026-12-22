@@ -60,7 +60,7 @@ def _assert_non_stream(provider: str, model: str) -> None:
         headers={"Authorization": f"Bearer {api_key}"},
         json={
             "model": model,
-            "max_tokens": 128,
+            "max_tokens": 256,
             "messages": [{"role": "user", "content": "Reply with one short word: ok"}],
         },
         timeout=30.0,
@@ -94,7 +94,7 @@ def _assert_stream_usage(provider: str, model: str) -> None:
         headers={"Authorization": f"Bearer {api_key}"},
         json={
             "model": model,
-            "max_tokens": 128,
+            "max_tokens": 256,
             "stream": True,
             "stream_options": {"include_usage": True},
             "messages": [{"role": "user", "content": "Say hello in two words."}],
@@ -161,7 +161,7 @@ def test_live_groq_tool_call():
     try:
         resp = client.chat.completions.create(
             model=GROQ_MODEL,
-            max_tokens=128,
+            max_tokens=256,
             tools=ORDER_TOOL,
             tool_choice="auto",
             messages=[{"role": "user", "content": "Check the status of order TOM-1042."}],
@@ -200,7 +200,7 @@ def test_live_gemini_tool_call_streaming():
     try:
         stream = client.chat.completions.create(
             model=GEMINI_MODEL,
-            max_tokens=128,
+            max_tokens=256,
             tools=ORDER_TOOL,
             tool_choice="auto",
             stream=True,
@@ -234,7 +234,8 @@ def test_live_gemini_tool_call_streaming():
     assert finish_reasons and finish_reasons[-1] == "tool_calls"
     args = json.loads("".join(args_parts))
     assert args.get("order_id") == "TOM-1042"
-    usage = usage_objs[0] if usage_objs else None
+    assert len(usage_objs) == 1
+    usage = usage_objs[0]
     print(
         f"[gemini stream tool-call] model={GEMINI_MODEL} latency_ms={elapsed_ms} "
         f"prompt_tokens={usage.prompt_tokens if usage else None} "

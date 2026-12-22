@@ -1,9 +1,12 @@
 from contextlib import asynccontextmanager
+import json
 import logging
+import time
 
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationError
+from redis.asyncio import Redis
 
 from app.config import get_settings
 from app.db import create_pool
@@ -19,6 +22,31 @@ class EvalTeamRequest(BaseModel):
     rpm: int | None = Field(default=None, ge=1, le=1_000_000)
     budget_inr: float | None = Field(default=None, ge=0, le=9_999_999_999.99, allow_inf_nan=False)
     blocked_topics: list[str] | None = None
+    routing_policy: str | None = None
+
+
+class PolicyCandidate(BaseModel):
+    provider: str = Field(min_length=1)
+    model: str = Field(min_length=1)
+
+
+class EvalPolicyRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    candidates: list[PolicyCandidate] = Field(min_length=1)
+    description: str = ""
+
+
+def _sanitized_validation_response(exc: ValidationError) -> JSONResponse:
+    sanitized_errors = [
+        {k: v for k, v in err.items() if k != "input"}
+        for err in exc.errors()
+    ]
+    return JSONResponse(status_code=422, content={"detail": sanitized_errors})
+
+
+def _require_eval_hooks(request: Request) -> None:
+    if not request.app.state.settings.eval_hooks_enabled:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
 
 
 @asynccontextmanager
@@ -27,6 +55,7 @@ async def lifespan(app: FastAPI):
     app.state.settings = settings
     app.state.providers = settings.providers
     app.state.db_pool = await create_pool(settings.database_url)
+    app.state.redis = Redis.from_url(settings.redis_url, decode_responses=True)
     applied = await run_migrations(app.state.db_pool, settings.migrations_dir)
     seeded = await seed_provider_models(app.state.db_pool)
     logger.info(
@@ -39,6 +68,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        await app.state.redis.aclose()
         await app.state.db_pool.close()
         logger.info("control_plane stopped")
 
@@ -55,19 +85,14 @@ async def health(request: Request) -> dict[str, str]:
 
 @app.post("/api/eval/team", status_code=status.HTTP_201_CREATED)
 async def create_eval_team(request: Request) -> JSONResponse:
-    if not request.app.state.settings.eval_hooks_enabled:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+    _require_eval_hooks(request)
 
     raw_body = await request.body()
     if raw_body.strip():
         try:
             payload = EvalTeamRequest.model_validate_json(raw_body)
         except ValidationError as exc:
-            sanitized_errors = [
-                {k: v for k, v in err.items() if k != "input"}
-                for err in exc.errors()
-            ]
-            return JSONResponse(status_code=422, content={"detail": sanitized_errors})
+            return _sanitized_validation_response(exc)
     else:
         payload = EvalTeamRequest()
 
@@ -75,16 +100,28 @@ async def create_eval_team(request: Request) -> JSONResponse:
     blocked_topics = payload.blocked_topics if payload.blocked_topics is not None else []
 
     async with request.app.state.db_pool.acquire() as conn:
+        if payload.routing_policy is not None:
+            exists = await conn.fetchval(
+                "SELECT 1 FROM routing_policies WHERE name = $1",
+                payload.routing_policy,
+            )
+            if not exists:
+                return JSONResponse(
+                    status_code=400,
+                    content={"detail": f"Unknown routing_policy '{payload.routing_policy}'."},
+                )
+
         async with conn.transaction():
             team_id = await conn.fetchval(
                 """
-                INSERT INTO teams (rpm, budget_inr, blocked_topics)
-                VALUES ($1, $2, $3)
+                INSERT INTO teams (rpm, budget_inr, blocked_topics, routing_policy)
+                VALUES ($1, $2, $3, $4)
                 RETURNING id
                 """,
                 payload.rpm,
                 payload.budget_inr,
                 blocked_topics,
+                payload.routing_policy,
             )
             await conn.execute(
                 """
@@ -101,8 +138,111 @@ async def create_eval_team(request: Request) -> JSONResponse:
     return JSONResponse(status_code=status.HTTP_201_CREATED, content={"api_key": raw_key})
 
 
+@app.put("/api/eval/policy")
+async def upsert_eval_policy(request: Request) -> JSONResponse:
+    _require_eval_hooks(request)
+
+    raw_body = await request.body()
+    try:
+        payload = EvalPolicyRequest.model_validate_json(raw_body)
+    except ValidationError as exc:
+        return _sanitized_validation_response(exc)
+
+    by_name = {p.name: p for p in request.app.state.providers}
+    for cand in payload.candidates:
+        provider = by_name.get(cand.provider)
+        if provider is None:
+            return JSONResponse(
+                status_code=400,
+                content={"detail": f"Unknown provider '{cand.provider}'."},
+            )
+        if cand.model not in provider.models:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "detail": f"Model '{cand.model}' is not configured for provider '{cand.provider}'."
+                },
+            )
+
+    candidates_json = json.dumps([c.model_dump() for c in payload.candidates])
+    async with request.app.state.db_pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO routing_policies (name, candidates, description, updated_at)
+            VALUES ($1, $2::jsonb, $3, NOW())
+            ON CONFLICT (name) DO UPDATE SET
+                candidates  = EXCLUDED.candidates,
+                description = EXCLUDED.description,
+                updated_at  = NOW()
+            """,
+            payload.name,
+            candidates_json,
+            payload.description,
+        )
+
+    logger.info("eval.policy.upserted name=%s candidates=%s", payload.name, len(payload.candidates))
+    return JSONResponse(
+        content={
+            "name": payload.name,
+            "candidates": [c.model_dump() for c in payload.candidates],
+            "description": payload.description,
+        }
+    )
+
+
 @app.get("/api/eval/providers")
 async def list_eval_providers(request: Request) -> dict[str, list[str]]:
-    if not request.app.state.settings.eval_hooks_enabled:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+    _require_eval_hooks(request)
     return {"providers": [p.name for p in request.app.state.providers]}
+
+
+@app.get("/api/eval/providers/health")
+async def get_providers_health(request: Request) -> dict[str, dict]:
+    _require_eval_hooks(request)
+    redis: Redis = request.app.state.redis
+    now = time.time()
+    result: dict[str, dict] = {}
+    for p in request.app.state.providers:
+        name = p.name
+        state_raw, failures_raw, open_until_raw, cooldown_raw = await redis.mget(
+            f"cb:{name}:state",
+            f"cb:{name}:failures",
+            f"cb:{name}:open_until",
+            f"rl:{name}:cooldown_until",
+        )
+        state = state_raw or "closed"
+        open_until = float(open_until_raw) if open_until_raw else None
+        if state == "open" and open_until is not None and now >= open_until:
+            state = "half_open"
+        cooldown_until = float(cooldown_raw) if cooldown_raw else None
+        if cooldown_until is not None and now >= cooldown_until:
+            cooldown_until = None
+        result[name] = {
+            "state": state,
+            "consecutive_failures": int(failures_raw) if failures_raw else 0,
+            "open_until": open_until,
+            "cooldown_until": cooldown_until,
+        }
+    return {"providers": result}
+
+
+@app.post("/api/eval/providers/health/reset")
+async def reset_providers_health(request: Request) -> dict[str, str]:
+    _require_eval_hooks(request)
+    redis: Redis = request.app.state.redis
+    keys_to_delete: list[str] = []
+    for p in request.app.state.providers:
+        name = p.name
+        keys_to_delete.extend(
+            [
+                f"cb:{name}:state",
+                f"cb:{name}:failures",
+                f"cb:{name}:open_until",
+                f"cb:{name}:probe",
+                f"rl:{name}:cooldown_until",
+            ]
+        )
+    if keys_to_delete:
+        await redis.delete(*keys_to_delete)
+    logger.info("eval.providers.health.reset count=%s", len(request.app.state.providers))
+    return {"status": "ok"}
