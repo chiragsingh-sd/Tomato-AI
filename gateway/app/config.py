@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     cb_probe_ttl_seconds: int = 15
     rate_limit_default_cooldown_seconds: int = 10
     rate_limit_max_cooldown_seconds: int = 60
+    usd_to_inr_rate: str = "92.74"
     allow_mock_headers: bool = False
 
     @property

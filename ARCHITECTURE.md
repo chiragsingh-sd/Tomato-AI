@@ -1,23 +1,27 @@
-# Tomato AI Platform — Stage 3 Design
+# Tomato AI Platform — Stage 4 Design
 
-Describes the **current Stage 3 request and resilience flow**. Budgets/billing, RPM enforcement, guardrails, semantic cache, and eval runner are Stage 4+.
+Describes the **current Stage 4 request, limits, billing, and resilience flow**. Semantic cache, async traces worker, PII redaction, eval runner, and UI are Stage 5+.
 
-## Resilience Flow
+## Request & Enforcement Flow
 
-1. **Auth & policy lookup:** Gateway authenticates the Bearer key against Postgres (`api_keys` joined with `teams.routing_policy`), resolves `X-Tomato-Policy` (or team policy, or default chain), and releases the DB connection immediately before any upstream call.
-2. **Candidate chain:** Explicit non-`auto` model/provider is pinned first, followed by remaining unique providers from the policy. `X-Tomato-Allow-Fallback: false` keeps only the first candidate.
-3. **Redis circuit breaker vs. `429` cooldown** (`gateway/app/resilience.py`):
-   - **Circuit breaker** (`cb:{provider}:state|failures|open_until|probe`): counts consecutive transient failures (`5xx`, timeout, `httpx.HTTPError`, invalid/non-dict JSON, pre-first-chunk or mid-stream drops). Transitions `open` at `CB_FAILURE_THRESHOLD` for `CB_RECOVERY_TIMEOUT_SECONDS`. On expiry, an atomic Lua script transitions to `half_open` and grants a single probe lock (`NX EX CB_PROBE_TTL_SECONDS`); concurrent requests skip with `cb_probe_busy`.
-   - **Rate-limit cooldown** (`rl:{provider}:cooldown_until`): `429` performs **0 retries**, records `Retry-After` cooldown (clamped `[1, RATE_LIMIT_MAX_COOLDOWN_SECONDS]`), and immediately falls back without tripping the CB.
-   - **Fail-open:** any `RedisError` logs a warning and returns `allow` so a Redis blip never bricks the gateway.
-4. **Retries & deadline:** `400`/`401`/`403`/`404`/`422` and local `n!=1` never retry or fall back. Transient failures retry up to `MAX_RETRIES_PER_PROVIDER` with jittered exponential backoff if `TOTAL_REQUEST_DEADLINE_SECONDS` leaves room for backoff + `0.25s`.
-5. **Streaming fallback boundary:** Gateway peeks the first normalized SSE chunk before sending `StreamingResponse`. Failures or truncation before the first chunk trigger retry/fallback. Once chunk 1 is sent, gateway commits to that provider; mid-stream errors emit `upstream_stream_interrupted`, record a CB failure, and stop without `[DONE]`. Client disconnects do **not** record a CB failure.
-6. **Headers:** `X-Tomato-Trace-Id`, `X-Tomato-Provider`, `X-Tomato-Cache: MISS`, `X-Tomato-Fallback: true|false`, `X-Tomato-Attempts`.
+1. **Auth & team context:** Gateway authenticates the Bearer key against Postgres (`api_keys` joined with `teams`: `routing_policy`, `rpm`, `budget_inr`, `spent_inr`, `blocked_topics`) and releases the DB connection immediately before any upstream call.
+2. **Pre-flight checks (order: `RPM -> blocked_topics -> budget`):**
+   - **RPM (`gateway/app/limits.py`):** Atomic Redis Lua fixed-window counter (`rpm:{team_id}:{minute_bucket}`, `EX 65`). Rejects over-limit with `429 rate_limit_error` + `Retry-After: max(1, ttl)`. Fails open on `RedisError`.
+   - **`blocked_topics` (`gateway/app/limits.py`):** Case-insensitive escaped regex across **`role == "user"` messages only** (`system` messages are not checked); word boundaries `\b` apply only on alphanumeric edges so terms like `c++` match safely. Blank entries are ignored. Rejects with `400 invalid_request_error` (`code="content_policy_violation"`). Never logs prompt text.
+   - **Budget:** Authoritative Postgres check (`budget_inr is not None and spent_inr >= budget_inr`; `budget_inr=0` blocks immediately). Rejects with `402 insufficient_quota` (`code="budget_exceeded"`). Never retried or fallen back.
+3. **Resilience & routing (`gateway/app/routing.py`, `gateway/app/resilience.py`):** Policy candidate chain, explicit model pinning, `X-Tomato-Allow-Fallback`, jittered exponential backoff retries, total deadline, Redis circuit breaker (atomic `half_open` probe lock), separate `429` cooldown, and streaming pre-first-chunk fallback.
+4. **Billing & usage ledger (`migrations/004_usage_ledger.sql`, `shared/pricing.py`):**
+   - For streaming requests, `OpenAICompatibleAdapter.open_stream` always injects `stream_options: {"include_usage": true}` upstream so callers cannot bypass billing, while emitting the final usage chunk to the client only if requested.
+   - Only the winning provider records usage (fallback attempts never bill).
+   - Streaming ledger writes run in the Starlette `BackgroundTask` after closing upstream (one-shot guard + `UNIQUE (trace_id)` + `try/except` logging).
+   - `teams.spent_inr` is incremented atomically in the same short transaction as `INSERT INTO usage_ledger ... ON CONFLICT (trace_id) DO NOTHING RETURNING id`.
+   - `USD_TO_INR_RATE` defaults to `92.74` (Dec 2026), parsed strictly as finite positive `Decimal`; `cost_inr` is quantized to 6 decimal places.
 
-## Key Resilience Environment Variables
+## Key Environment Variables
 
 | Variable | Default (live) | Mock override |
 |---|---|---|
+| `USD_TO_INR_RATE` | `92.74` | `92.74` |
 | `PROVIDER_CONNECT_TIMEOUT_SECONDS` | `5.0` | `5.0` |
 | `PROVIDER_REQUEST_TIMEOUT_SECONDS` | `15.0` | `1.5` |
 | `PROVIDER_STREAM_READ_TIMEOUT_SECONDS` | `30.0` | `1.5` |
@@ -29,14 +33,3 @@ Describes the **current Stage 3 request and resilience flow**. Budgets/billing, 
 | `CB_PROBE_TTL_SECONDS` | `15` | `5` |
 | `RATE_LIMIT_DEFAULT_COOLDOWN_SECONDS` | `10` | `10` |
 | `RATE_LIMIT_MAX_COOLDOWN_SECONDS` | `60` | `60` |
-
-## Configured Model List Prices (Dec 2026)
-
-| Provider | Model ID | Input / 1M (USD) | Output / 1M (USD) | Notes |
-|---|---|---|---|---|
-| `groq` | `openai/gpt-oss-20b` | $0.17 | $0.36 | Free tier: 10 RPM / 100 RPD / 8K TPM / 200K TPD |
-| `groq` | `openai/gpt-oss-120b` | $0.33 | $0.71 | Strips `logprobs`, `logit_bias`, `top_logprobs`, `messages[].name`; rejects `n != 1` |
-| `gemini` | `gemini-3.1-flash-lite` | $0.25 | $1.50 | Default Gemini model |
-| `gemini` | `gemini-3.8-flash` | $0.75 | $3.75 | Doubles to $1.50 / $7.50 on 1 Jan 2027 |
-
-**Thinking-token billing note (`shared/pricing.py`):** Gemini's OpenAI-compatible endpoint excludes internal thinking tokens from `completion_tokens` while including them in `total_tokens`. `shared/pricing.py` bills `max(completion_tokens, total_tokens - prompt_tokens)` as output tokens without double-counting providers that nest `reasoning_tokens` inside `completion_tokens`.

@@ -1,9 +1,12 @@
 import asyncio
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from decimal import Decimal
 import json
 import logging
 import re
 import time
+from typing import Any
 import uuid
 
 from fastapi import FastAPI, Request
@@ -17,6 +20,13 @@ from app.adapters import OpenAICompatibleAdapter, ProviderAdapter
 from app.config import get_settings
 from app.db import create_pool
 from app.errors import openai_error
+from app.limits import (
+    RateLimiter,
+    find_blocked_topic,
+    parse_usd_to_inr_rate,
+    quantize_usd,
+    usd_to_inr,
+)
 from app.resilience import (
     CircuitBreakerStore,
     classify_status,
@@ -30,6 +40,17 @@ from app.routing import (
     parse_allow_fallback,
 )
 from shared.keys import hash_api_key
+from shared.pricing import calculate_cost_usd, extract_billable_tokens
+
+
+@dataclass(frozen=True)
+class TeamContext:
+    team_id: int
+    routing_policy: str | None
+    rpm: int | None
+    budget_inr: Decimal | None
+    spent_inr: Decimal
+    blocked_topics: list[str]
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 # Prevent httpx/httpcore from ever logging headers or URLs at debug level.
@@ -94,9 +115,11 @@ async def lifespan(app: FastAPI):
         )
 
     app.state.settings = settings
+    app.state.usd_to_inr_rate = parse_usd_to_inr_rate(settings.usd_to_inr_rate)
     app.state.providers = providers
     app.state.db_pool = await create_pool(settings.database_url)
     app.state.redis = Redis.from_url(settings.redis_url, decode_responses=True)
+    app.state.rate_limiter = RateLimiter(app.state.redis)
     app.state.cb = CircuitBreakerStore(
         redis=app.state.redis,
         failure_threshold=settings.cb_failure_threshold,
@@ -164,8 +187,8 @@ def _extract_bearer_token(auth_header: str | None) -> str | None:
     return token or None
 
 
-async def _authenticate(request: Request) -> tuple[int | None, str | None, JSONResponse | None]:
-    """Validate Authorization Bearer token against Postgres and return (team_id, team_policy, error).
+async def _authenticate(request: Request) -> tuple[TeamContext | None, JSONResponse | None]:
+    """Validate Authorization Bearer token against Postgres and return (TeamContext, error).
 
     Releases the DB connection immediately so no transaction is held during upstream calls.
     Never caches misses (or hits), so newly created keys work immediately.
@@ -173,7 +196,6 @@ async def _authenticate(request: Request) -> tuple[int | None, str | None, JSONR
     raw_token = _extract_bearer_token(request.headers.get("authorization"))
     if not raw_token:
         return (
-            None,
             None,
             openai_error(
                 status_code=401,
@@ -187,7 +209,7 @@ async def _authenticate(request: Request) -> tuple[int | None, str | None, JSONR
     async with request.app.state.db_pool.acquire() as conn:
         row = await conn.fetchrow(
             """
-            SELECT ak.team_id, t.routing_policy
+            SELECT ak.team_id, t.routing_policy, t.rpm, t.budget_inr, t.spent_inr, t.blocked_topics
             FROM api_keys ak
             JOIN teams t ON t.id = ak.team_id
             WHERE ak.key_hash = $1 AND ak.revoked_at IS NULL
@@ -198,7 +220,6 @@ async def _authenticate(request: Request) -> tuple[int | None, str | None, JSONR
     if row is None:
         return (
             None,
-            None,
             openai_error(
                 status_code=401,
                 message="Invalid API key.",
@@ -206,7 +227,97 @@ async def _authenticate(request: Request) -> tuple[int | None, str | None, JSONR
                 code="invalid_api_key",
             ),
         )
-    return int(row["team_id"]), row["routing_policy"], None
+    return (
+        TeamContext(
+            team_id=int(row["team_id"]),
+            routing_policy=row["routing_policy"],
+            rpm=int(row["rpm"]) if row["rpm"] is not None else None,
+            budget_inr=Decimal(str(row["budget_inr"])) if row["budget_inr"] is not None else None,
+            spent_inr=Decimal(str(row["spent_inr"])) if row["spent_inr"] is not None else Decimal("0"),
+            blocked_topics=list(row["blocked_topics"] or []),
+        ),
+        None,
+    )
+
+
+async def _record_usage_ledger(
+    db_pool,
+    usd_to_inr_rate: Decimal,
+    trace_id: str,
+    team_id: int,
+    provider_name: str,
+    model_id: str,
+    usage: dict[str, Any] | None,
+) -> None:
+    """Persist one usage_ledger row (deduped by UNIQUE trace_id) and increment teams.spent_inr."""
+    if not isinstance(usage, dict):
+        return
+    try:
+        tokens = extract_billable_tokens(usage)
+        async with db_pool.acquire() as conn:
+            price_row = await conn.fetchrow(
+                """
+                SELECT input_usd_per_1m, output_usd_per_1m
+                FROM provider_models
+                WHERE provider = $1 AND model_id = $2
+                """,
+                provider_name,
+                model_id,
+            )
+            if price_row is None:
+                logger.warning(
+                    "usage.price_missing trace_id=%s provider=%s model=%s",
+                    trace_id,
+                    provider_name,
+                    _sanitize_for_log(model_id),
+                )
+                in_rate = Decimal("0")
+                out_rate = Decimal("0")
+            else:
+                in_rate = Decimal(str(price_row["input_usd_per_1m"]))
+                out_rate = Decimal(str(price_row["output_usd_per_1m"]))
+
+            cost_usd = quantize_usd(calculate_cost_usd(usage, in_rate, out_rate))
+            cost_inr = usd_to_inr(cost_usd, usd_to_inr_rate)
+
+            async with conn.transaction():
+                inserted_id = await conn.fetchval(
+                    """
+                    INSERT INTO usage_ledger (
+                        trace_id,
+                        team_id,
+                        provider,
+                        model_id,
+                        prompt_tokens,
+                        visible_completion_tokens,
+                        reasoning_tokens,
+                        billable_output_tokens,
+                        cost_usd,
+                        cost_inr
+                    )
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                    ON CONFLICT (trace_id) DO NOTHING
+                    RETURNING id
+                    """,
+                    trace_id,
+                    team_id,
+                    provider_name,
+                    model_id,
+                    tokens.prompt_tokens,
+                    tokens.visible_completion_tokens,
+                    tokens.reasoning_tokens,
+                    tokens.billable_output_tokens,
+                    cost_usd,
+                    cost_inr,
+                )
+                if inserted_id is not None:
+                    await conn.execute(
+                        "UPDATE teams SET spent_inr = spent_inr + $1 WHERE id = $2",
+                        cost_inr,
+                        team_id,
+                    )
+    except Exception:
+        logger.warning("usage.record_failed trace_id=%s team_id=%s", trace_id, team_id, exc_info=True)
 
 
 async def _lookup_policy(request: Request, policy_name: str):
@@ -251,7 +362,7 @@ async def health(request: Request) -> dict[str, str]:
 
 @app.get("/v1/models")
 async def list_models(request: Request):
-    _team_id, _team_policy, auth_error = await _authenticate(request)
+    _team, auth_error = await _authenticate(request)
     if auth_error is not None:
         return auth_error
 
@@ -283,9 +394,11 @@ async def chat_completions(request: Request):
     settings = request.app.state.settings
     cb: CircuitBreakerStore = request.app.state.cb
 
-    team_id, team_policy, auth_error = await _authenticate(request)
-    if auth_error is not None or team_id is None:
+    team, auth_error = await _authenticate(request)
+    if auth_error is not None or team is None:
         return _with_headers(auth_error, _tomato_headers(trace_id))
+    team_id = team.team_id
+    team_policy = team.routing_policy
 
     try:
         allow_fallback = parse_allow_fallback(request.headers.get("x-tomato-allow-fallback"))
@@ -320,6 +433,49 @@ async def chat_completions(request: Request):
     if not isinstance(raw_stream, bool):
         return _with_headers(
             openai_error(400, "'stream' must be a boolean.", error_type="invalid_request_error", param="stream"),
+            _tomato_headers(trace_id),
+        )
+
+    # Check order: RPM -> blocked_topics -> budget (before any upstream call).
+    rate_limiter: RateLimiter = request.app.state.rate_limiter
+    allowed, retry_after_s = await rate_limiter.check_rpm(team_id, team.rpm)
+    if not allowed:
+        logger.info("chat.rejected trace_id=%s team_id=%s outcome=rpm_limit", trace_id, team_id)
+        hdrs = _tomato_headers(trace_id)
+        hdrs["Retry-After"] = str(max(1, retry_after_s))
+        return _with_headers(
+            openai_error(
+                status_code=429,
+                message="Team rate limit (RPM) exceeded.",
+                error_type="rate_limit_error",
+                code="rate_limit_exceeded",
+            ),
+            hdrs,
+        )
+
+    matched_topic = find_blocked_topic(payload.get("messages"), team.blocked_topics)
+    if matched_topic is not None:
+        # Never log prompt contents or matched user text.
+        logger.info("chat.rejected trace_id=%s team_id=%s outcome=blocked_topic", trace_id, team_id)
+        return _with_headers(
+            openai_error(
+                status_code=400,
+                message="Request violates team content policy (blocked topic).",
+                error_type="invalid_request_error",
+                code="content_policy_violation",
+            ),
+            _tomato_headers(trace_id),
+        )
+
+    if team.budget_inr is not None and team.spent_inr >= team.budget_inr:
+        logger.info("chat.rejected trace_id=%s team_id=%s outcome=budget_exceeded", trace_id, team_id)
+        return _with_headers(
+            openai_error(
+                status_code=402,
+                message="Team budget exceeded.",
+                error_type="insufficient_quota",
+                code="budget_exceeded",
+            ),
             _tomato_headers(trace_id),
         )
 
@@ -435,6 +591,16 @@ async def chat_completions(request: Request):
                     cb_state = await cb.record_success(provider.name, is_probe=is_probe)
                     attempts.append(f"{provider.name}:{result.status_code}")
                     used_fallback = fallback_used or (provider.name != first_provider_name)
+                    if isinstance(result.body, dict):
+                        await _record_usage_ledger(
+                            request.app.state.db_pool,
+                            request.app.state.usd_to_inr_rate,
+                            trace_id,
+                            team_id,
+                            provider.name,
+                            resolved_model,
+                            result.body.get("usage"),
+                        )
                     _log_attempt(
                         trace_id,
                         team_id,
@@ -532,12 +698,14 @@ async def chat_completions(request: Request):
                 break
 
             # --- Streaming path: peek first SSE chunk before committing ---
+            usage_sink: dict[str, Any] = {}
             error_result, sse_iter, close_upstream = await adapter.open_stream(
                 payload=payload,
                 resolved_model=resolved_model,
                 passthrough_headers=passthrough_headers,
                 request_timeout_seconds=attempt_timeout,
                 stream_read_timeout_seconds=settings.provider_stream_read_timeout_seconds,
+                usage_sink=usage_sink,
             )
             if error_result is not None or sse_iter is None or close_upstream is None:
                 latency_ms = int((time.monotonic() - t0) * 1000)
@@ -730,6 +898,30 @@ async def chat_completions(request: Request):
                 finally:
                     await closer()
 
+            recorded_usage = False
+
+            async def finalize_stream(
+                closer=close_upstream,
+                sink=usage_sink,
+                prov_name: str = provider.name,
+                mod_id: str = resolved_model,
+            ) -> None:
+                nonlocal recorded_usage
+                try:
+                    await closer()
+                finally:
+                    if not recorded_usage:
+                        recorded_usage = True
+                        await _record_usage_ledger(
+                            request.app.state.db_pool,
+                            request.app.state.usd_to_inr_rate,
+                            trace_id,
+                            team_id,
+                            prov_name,
+                            mod_id,
+                            sink.get("usage"),
+                        )
+
             stream_headers = {
                 **_tomato_headers(trace_id, provider.name, fallback=used_fallback, attempts=attempts),
                 "Cache-Control": "no-cache",
@@ -739,7 +931,7 @@ async def chat_completions(request: Request):
                 stream_with_disconnect_guard(),
                 media_type="text/event-stream",
                 headers=stream_headers,
-                background=BackgroundTask(close_upstream),
+                background=BackgroundTask(finalize_stream),
             )
 
     # All candidates failed or were skipped.

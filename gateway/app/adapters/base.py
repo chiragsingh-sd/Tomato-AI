@@ -53,6 +53,7 @@ class ProviderAdapter(ABC):
         passthrough_headers: dict[str, str] | None = None,
         request_timeout_seconds: float | None = None,
         stream_read_timeout_seconds: float | None = None,
+        usage_sink: dict[str, Any] | None = None,
     ) -> tuple[UpstreamResult | None, AsyncIterator[bytes] | None, Callable[[], Awaitable[None]] | None]:
         """Open a streaming chat completion request.
 

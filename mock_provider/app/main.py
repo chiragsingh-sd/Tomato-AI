@@ -84,6 +84,15 @@ def _parse_delay_ms(request: Request) -> int:
     return max(0, min(val, 2000))
 
 
+def _parse_thinking_tokens(request: Request) -> int:
+    raw = request.headers.get("x-mock-thinking-tokens", "0").strip()
+    try:
+        val = int(raw)
+    except ValueError:
+        return 0
+    return max(0, min(val, 10000))
+
+
 def _parse_fail_action(request: Request) -> str | None:
     """Return fault action targeting PROVIDER_NAME from X-Mock-Fail-Map, else None."""
     raw = request.headers.get("x-mock-fail-map", "").strip()
@@ -206,6 +215,7 @@ async def chat_completions(request: Request):
         and payload["stream_options"].get("include_usage") is True
     )
     delay_ms = _parse_delay_ms(request)
+    thinking_tokens = _parse_thinking_tokens(request)
     quirk = request.headers.get("x-mock-quirk", "").strip().lower()
     tool_name = _pick_tool_name(payload, request, echo_text)
     inspect_hdrs = _inspect_headers(payload, request)
@@ -213,6 +223,10 @@ async def chat_completions(request: Request):
     completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
     created = int(time.time())
     usage = _deterministic_usage(echo_text, tool_name or echo_text)
+    if thinking_tokens > 0:
+        # Mirror Gemini's OpenAI-compat behavior: thinking tokens are excluded from
+        # completion_tokens while included in total_tokens.
+        usage["total_tokens"] += thinking_tokens
 
     # Never log message contents or auth headers.
     logger.info(

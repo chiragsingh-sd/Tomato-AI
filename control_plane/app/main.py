@@ -135,7 +135,84 @@ async def create_eval_team(request: Request) -> JSONResponse:
 
     # Never log raw API keys or key prefixes.
     logger.info("eval.team.created team_id=%s", team_id)
-    return JSONResponse(status_code=status.HTTP_201_CREATED, content={"api_key": raw_key})
+    return JSONResponse(
+        status_code=status.HTTP_201_CREATED,
+        content={"api_key": raw_key, "team_id": team_id},
+    )
+
+
+@app.get("/api/eval/team/{team_id}/usage")
+async def get_eval_team_usage(team_id: int, request: Request) -> JSONResponse:
+    _require_eval_hooks(request)
+    async with request.app.state.db_pool.acquire() as conn:
+        team_row = await conn.fetchrow(
+            """
+            SELECT id, rpm, budget_inr, spent_inr, blocked_topics
+            FROM teams
+            WHERE id = $1
+            """,
+            team_id,
+        )
+        if team_row is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Team not found")
+
+        agg = await conn.fetchrow(
+            """
+            SELECT
+                COUNT(*) AS ledger_count,
+                COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                COALESCE(SUM(visible_completion_tokens), 0) AS visible_completion_tokens,
+                COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
+                COALESCE(SUM(billable_output_tokens), 0) AS billable_output_tokens,
+                COALESCE(SUM(cost_usd), 0) AS total_cost_usd,
+                COALESCE(SUM(cost_inr), 0) AS total_cost_inr
+            FROM usage_ledger
+            WHERE team_id = $1
+            """,
+            team_id,
+        )
+        recent_rows = await conn.fetch(
+            """
+            SELECT trace_id, provider, model_id, prompt_tokens, visible_completion_tokens,
+                   reasoning_tokens, billable_output_tokens, cost_usd, cost_inr
+            FROM usage_ledger
+            WHERE team_id = $1
+            ORDER BY id DESC
+            LIMIT 20
+            """,
+            team_id,
+        )
+
+    return JSONResponse(
+        content={
+            "team_id": int(team_row["id"]),
+            "rpm": int(team_row["rpm"]) if team_row["rpm"] is not None else None,
+            "budget_inr": str(team_row["budget_inr"]) if team_row["budget_inr"] is not None else None,
+            "spent_inr": str(team_row["spent_inr"]),
+            "blocked_topics": list(team_row["blocked_topics"] or []),
+            "ledger_count": int(agg["ledger_count"]),
+            "prompt_tokens": int(agg["prompt_tokens"]),
+            "visible_completion_tokens": int(agg["visible_completion_tokens"]),
+            "reasoning_tokens": int(agg["reasoning_tokens"]),
+            "billable_output_tokens": int(agg["billable_output_tokens"]),
+            "total_cost_usd": str(agg["total_cost_usd"]),
+            "total_cost_inr": str(agg["total_cost_inr"]),
+            "rows": [
+                {
+                    "trace_id": r["trace_id"],
+                    "provider": r["provider"],
+                    "model_id": r["model_id"],
+                    "prompt_tokens": int(r["prompt_tokens"]),
+                    "visible_completion_tokens": int(r["visible_completion_tokens"]),
+                    "reasoning_tokens": int(r["reasoning_tokens"]),
+                    "billable_output_tokens": int(r["billable_output_tokens"]),
+                    "cost_usd": str(r["cost_usd"]),
+                    "cost_inr": str(r["cost_inr"]),
+                }
+                for r in recent_rows
+            ],
+        }
+    )
 
 
 @app.put("/api/eval/policy")

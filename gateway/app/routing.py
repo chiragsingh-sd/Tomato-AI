@@ -14,6 +14,7 @@ ALLOWED_PASSTHROUGH_HEADERS = frozenset(
         "x-mock-quirk",
         "x-mock-inspect",
         "x-mock-fail-map",
+        "x-mock-thinking-tokens",
     }
 )
 

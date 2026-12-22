@@ -260,14 +260,23 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         passthrough_headers: dict[str, str] | None = None,
         request_timeout_seconds: float | None = None,
         stream_read_timeout_seconds: float | None = None,
+        usage_sink: dict[str, Any] | None = None,
     ) -> tuple[UpstreamResult | None, AsyncIterator[bytes] | None, Callable[[], Awaitable[None]] | None]:
         param_err = self._validate_provider_params(payload)
         if param_err is not None:
             return param_err, None, None
 
+        # Remember whether the client asked for usage chunks, but ALWAYS request
+        # include_usage from upstream so callers cannot bypass billing.
+        client_include_usage = _extract_include_usage(payload)
         upstream_payload = self.prepare_payload(payload, resolved_model)
+        if "stream_options" not in self.provider.strip_fields:
+            raw_so = upstream_payload.get("stream_options")
+            upstream_so = dict(raw_so) if isinstance(raw_so, dict) else {}
+            upstream_so["include_usage"] = True
+            upstream_payload["stream_options"] = upstream_so
+
         headers = self._build_headers(passthrough_headers)
-        include_usage = _extract_include_usage(payload)
 
         req_timeout = request_timeout_seconds or self._default_timeout
         read_timeout = stream_read_timeout_seconds or self._stream_read_timeout
@@ -373,6 +382,8 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                         chunk_usage = _sanitize_usage(chunk.pop("usage", None))
                         if chunk_usage is not None:
                             latest_usage = chunk_usage
+                            if usage_sink is not None:
+                                usage_sink["usage"] = chunk_usage
 
                         choices = chunk.get("choices")
                         if not isinstance(choices, list):
@@ -432,7 +443,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                     )
                     return
 
-                if include_usage and latest_usage is not None:
+                if client_include_usage and latest_usage is not None:
                     yield _sse_bytes(
                         {
                             "id": last_id,
