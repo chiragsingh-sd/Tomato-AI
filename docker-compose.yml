@@ -1,7 +1,14 @@
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   caddy:
     image: caddy:2.9.1-alpine
     restart: unless-stopped
+    logging: *default-logging
     ports:
       - "${HTTP_PORT:-8080}:80"
     volumes:
@@ -19,15 +26,19 @@ services:
       context: .
       dockerfile: gateway/Dockerfile
     restart: unless-stopped
+    logging: *default-logging
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
       PROVIDERS_CONFIG: ${PROVIDERS_CONFIG}
       DEFAULT_PROVIDER: ${DEFAULT_PROVIDER:-mock-a}
       UPSTREAM_TIMEOUT_SECONDS: ${UPSTREAM_TIMEOUT_SECONDS:-60}
+      ALLOW_MOCK_HEADERS: "true"
     depends_on:
       postgres:
         condition: service_healthy
       redis:
+        condition: service_healthy
+      control-plane:
         condition: service_healthy
       mock-a:
         condition: service_healthy
@@ -45,10 +56,14 @@ services:
       context: .
       dockerfile: control_plane/Dockerfile
     restart: unless-stopped
+    logging: *default-logging
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
       EVAL_HOOKS_ENABLED: ${EVAL_HOOKS_ENABLED:-false}
       PROVIDERS_CONFIG: ${PROVIDERS_CONFIG}
+      MIGRATIONS_DIR: /app/migrations
+    volumes:
+      - ./migrations:/app/migrations:ro
     depends_on:
       postgres:
         condition: service_healthy
@@ -66,8 +81,10 @@ services:
       context: ./mock_provider
       dockerfile: Dockerfile
     restart: unless-stopped
+    logging: *default-logging
     environment:
       PROVIDER_NAME: mock-a
+      MODEL_NAME: mock-a-model
     command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8001"]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health')"]
@@ -81,8 +98,10 @@ services:
       context: ./mock_provider
       dockerfile: Dockerfile
     restart: unless-stopped
+    logging: *default-logging
     environment:
       PROVIDER_NAME: mock-b
+      MODEL_NAME: mock-b-model
     command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8002"]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health')"]
@@ -94,6 +113,7 @@ services:
   postgres:
     image: pgvector/pgvector:pg16
     restart: unless-stopped
+    logging: *default-logging
     environment:
       POSTGRES_DB: ${POSTGRES_DB}
       POSTGRES_USER: ${POSTGRES_USER}
@@ -111,6 +131,7 @@ services:
   redis:
     image: redis:7.4.2-alpine
     restart: unless-stopped
+    logging: *default-logging
     command: ["redis-server", "--appendonly", "yes"]
     volumes:
       - redis_data:/data

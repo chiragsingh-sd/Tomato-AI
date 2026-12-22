@@ -9,6 +9,7 @@ class Settings(BaseSettings):
     database_url: str
     eval_hooks_enabled: bool = False
     providers_config: str
+    migrations_dir: str = "/app/migrations"
 
     @property
     def providers(self) -> list[ProviderConfig]:

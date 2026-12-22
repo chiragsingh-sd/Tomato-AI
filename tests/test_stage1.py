@@ -54,7 +54,8 @@ def test_models_endpoint():
     assert body["object"] == "list"
     ids = [m["id"] for m in body["data"]]
     assert "auto" in ids
-    assert "mock-a" in ids
+    assert "mock-a-model" in ids
+    assert "mock-b-model" in ids
 
 
 def test_models_endpoint_requires_auth():
@@ -78,7 +79,7 @@ def test_chat_completions_non_streaming_sdk():
             {"role": "user", "content": "hello from stage 1"},
         ],
     )
-    assert resp.model == "auto"
+    assert resp.model == "mock-a-model"
     assert resp.choices[0].message.role == "assistant"
     assert resp.choices[0].message.content == "hello from stage 1"
     assert resp.choices[0].finish_reason == "stop"
@@ -92,7 +93,7 @@ def test_chat_completions_unknown_model_accepted():
         model="some-unknown-future-model",
         messages=[{"role": "user", "content": "echo me"}],
     )
-    assert resp.model == "some-unknown-future-model"
+    assert resp.model == "mock-a-model"
     assert resp.choices[0].message.content == "echo me"
 
 

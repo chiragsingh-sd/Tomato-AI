@@ -1,52 +1,121 @@
+"""Mock OpenAI-compatible provider for offline tests and future load tests ONLY.
+
+Not a real LLM. Never logs message contents or API key values.
+"""
+
+import asyncio
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from typing import Any
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logger = logging.getLogger("mock_provider")
 
 PROVIDER_NAME = os.getenv("PROVIDER_NAME", "mock")
+MODEL_NAME = os.getenv("MODEL_NAME", f"{PROVIDER_NAME}-model")
+_TOOL_MARKER = re.compile(r"\[mock_tool:([A-Za-z0-9_\-]+)\]")
 
 app = FastAPI(title=f"Tomato Mock Provider ({PROVIDER_NAME})")
 
-
-class ChatMessage(BaseModel):
-    role: str
-    content: Any = ""
-
-
-class ChatCompletionRequest(BaseModel):
-    model: str = "mock"
-    messages: list[ChatMessage] = []
-    stream: bool = False
+# Counters only — never store message contents or key values.
+_STATS = {
+    "requests_total": 0,
+    "streams_aborted": 0,
+    "saw_tomato_key_count": 0,
+}
 
 
-def extract_last_user_message(messages: list[ChatMessage]) -> str:
-    """Return the text of the last user message without logging its contents."""
+def _extract_last_user_message(messages: list[dict[str, Any]]) -> str:
     for msg in reversed(messages):
-        if msg.role == "user":
-            if isinstance(msg.content, str):
-                return msg.content
-            if isinstance(msg.content, list):
+        if isinstance(msg, dict) and msg.get("role") == "user":
+            content = msg.get("content", "")
+            if isinstance(content, str):
+                return content
+            if isinstance(content, list):
                 parts = [
                     str(part.get("text", ""))
-                    for part in msg.content
+                    for part in content
                     if isinstance(part, dict) and part.get("type") == "text"
                 ]
                 return "".join(parts)
-            return str(msg.content)
+            return str(content)
     return ""
+
+
+def _split_into_chunks(text: str, min_chunks: int = 3) -> list[str]:
+    if not text:
+        return ["", "", ""]
+    if len(text) <= min_chunks:
+        return list(text) + [""] * (min_chunks - len(text))
+    size = max(1, (len(text) + min_chunks - 1) // min_chunks)
+    chunks = [text[i : i + size] for i in range(0, len(text), size)]
+    while len(chunks) < min_chunks:
+        chunks.append("")
+    return chunks
+
+
+def _deterministic_usage(prompt_text: str, completion_text: str) -> dict[str, int]:
+    prompt_tokens = max(1, len(prompt_text.split()))
+    completion_tokens = max(1, len(completion_text.split()))
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+    }
 
 
 def _sse_line(payload: dict[str, Any]) -> str:
     return f"data: {json.dumps(payload)}\n\n"
+
+
+def _parse_delay_ms(request: Request) -> int:
+    raw = request.headers.get("x-mock-delay-ms", "0").strip()
+    try:
+        val = int(raw)
+    except ValueError:
+        return 0
+    return max(0, min(val, 2000))
+
+
+def _pick_tool_name(payload: dict[str, Any], request: Request, last_user: str) -> str | None:
+    tools = payload.get("tools")
+    if not isinstance(tools, list) or not tools:
+        return None
+    force = request.headers.get("x-mock-force-tool", "").lower() == "true"
+    match = _TOOL_MARKER.search(last_user)
+    if match:
+        return match.group(1)
+    if force:
+        first_fn = tools[0].get("function", {}) if isinstance(tools[0], dict) else {}
+        return str(first_fn.get("name") or "mock_fn")
+    return None
+
+
+def _inspect_headers(payload: dict[str, Any], request: Request) -> dict[str, str]:
+    if request.headers.get("x-mock-inspect", "").lower() != "true":
+        return {}
+    messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
+    saw_name = any(isinstance(m, dict) and "name" in m for m in messages)
+    saw_extra = any(
+        isinstance(m, dict)
+        and isinstance(m.get("tool_calls"), list)
+        and any(isinstance(tc, dict) and "extra_content" in tc for tc in m["tool_calls"])
+        for m in messages
+    )
+    saw_reasoning = "reasoning_effort" in payload
+    return {
+        "X-Mock-Saw-Fields": ",".join(sorted(payload.keys())),
+        "X-Mock-Saw-Message-Name": "true" if saw_name else "false",
+        "X-Mock-Saw-Extra-Content": "true" if saw_extra else "false",
+        "X-Mock-Saw-Reasoning-Effort": "true" if saw_reasoning else "false",
+    }
 
 
 @app.get("/health")
@@ -54,23 +123,77 @@ async def health() -> dict[str, str]:
     return {"status": "ok", "service": "mock-provider", "provider": PROVIDER_NAME}
 
 
+@app.get("/debug/stats")
+async def debug_stats() -> dict[str, int]:
+    return dict(_STATS)
+
+
 @app.post("/v1/chat/completions")
-async def chat_completions(body: ChatCompletionRequest):
-    echo_text = extract_last_user_message(body.messages)
+async def chat_completions(request: Request):
+    _STATS["requests_total"] += 1
+    auth_header = request.headers.get("authorization", "")
+    if "tmt_" in auth_header:
+        _STATS["saw_tomato_key_count"] += 1
+
+    payload = await request.json()
+    messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
+    echo_text = _extract_last_user_message(messages)
+    is_stream = bool(payload.get("stream", False))
+    include_usage = (
+        isinstance(payload.get("stream_options"), dict)
+        and payload["stream_options"].get("include_usage") is True
+    )
+    delay_ms = _parse_delay_ms(request)
+    quirk = request.headers.get("x-mock-quirk", "").strip().lower()
+    tool_name = _pick_tool_name(payload, request, echo_text)
+    inspect_hdrs = _inspect_headers(payload, request)
+
     completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
     created = int(time.time())
-    model = body.model
+    usage = _deterministic_usage(echo_text, tool_name or echo_text)
 
-    # Never log message contents.
-    logger.info("chat.completions provider=%s model=%s stream=%s", PROVIDER_NAME, model, body.stream)
+    # Never log message contents or auth headers.
+    logger.info(
+        "chat.completions provider=%s model=%s stream=%s tool=%s",
+        PROVIDER_NAME,
+        MODEL_NAME,
+        is_stream,
+        tool_name is not None,
+    )
 
-    if not body.stream:
-        return JSONResponse(
-            content={
+    if not is_stream:
+        if tool_name is not None:
+            args_json = json.dumps({"echo": echo_text, "provider": PROVIDER_NAME})
+            content_body = {
                 "id": completion_id,
                 "object": "chat.completion",
                 "created": created,
-                "model": model,
+                "model": MODEL_NAME,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": f"call_{uuid.uuid4().hex[:16]}",
+                                    "type": "function",
+                                    "function": {"name": tool_name, "arguments": args_json},
+                                }
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+                "usage": usage,
+            }
+        else:
+            content_body = {
+                "id": completion_id,
+                "object": "chat.completion",
+                "created": created,
+                "model": MODEL_NAME,
                 "choices": [
                     {
                         "index": 0,
@@ -78,70 +201,166 @@ async def chat_completions(body: ChatCompletionRequest):
                         "finish_reason": "stop",
                     }
                 ],
-                "usage": {
-                    "prompt_tokens": 0,
-                    "completion_tokens": 0,
-                    "total_tokens": 0,
-                },
+                "usage": usage,
             }
-        )
+        return JSONResponse(content=content_body, headers=inspect_hdrs)
 
     async def event_stream():
-        # Chunk 1: assistant role announcement
-        yield _sse_line(
-            {
-                "id": completion_id,
-                "object": "chat.completion.chunk",
-                "created": created,
-                "model": model,
-                "choices": [
-                    {
-                        "index": 0,
-                        "delta": {"role": "assistant", "content": ""},
-                        "finish_reason": None,
-                    }
-                ],
-            }
-        )
-        # Chunk 2: echoed content
-        yield _sse_line(
-            {
-                "id": completion_id,
-                "object": "chat.completion.chunk",
-                "created": created,
-                "model": model,
-                "choices": [
-                    {
-                        "index": 0,
-                        "delta": {"content": echo_text},
-                        "finish_reason": None,
-                    }
-                ],
-            }
-        )
-        # Chunk 3: stop reason
-        yield _sse_line(
-            {
-                "id": completion_id,
-                "object": "chat.completion.chunk",
-                "created": created,
-                "model": model,
-                "choices": [
-                    {
-                        "index": 0,
-                        "delta": {},
-                        "finish_reason": "stop",
-                    }
-                ],
-            }
-        )
-        yield "data: [DONE]\n\n"
+        completed = False
+        try:
+            async def _maybe_delay():
+                if delay_ms > 0:
+                    await asyncio.sleep(delay_ms / 1000.0)
+                if await request.is_disconnected():
+                    raise asyncio.CancelledError()
 
+            def _maybe_add_usage(chunk_obj: dict[str, Any]) -> dict[str, Any]:
+                if quirk == "per-chunk-usage":
+                    chunk_obj["usage"] = usage
+                return chunk_obj
+
+            # Chunk 1: assistant role announcement
+            yield _sse_line(
+                _maybe_add_usage(
+                    {
+                        "id": completion_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": MODEL_NAME,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"role": "assistant", "content": ""},
+                                "finish_reason": None,
+                            }
+                        ],
+                    }
+                )
+            )
+
+            if tool_name is not None:
+                call_id = f"call_{uuid.uuid4().hex[:16]}"
+                args_json = json.dumps({"echo": echo_text, "provider": PROVIDER_NAME})
+                part1 = args_json[: len(args_json) // 2]
+                part2 = args_json[len(args_json) // 2 :]
+
+                tc_first: dict[str, Any] = {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": tool_name, "arguments": part1},
+                }
+                tc_second: dict[str, Any] = {
+                    "function": {"arguments": part2},
+                }
+                if quirk != "gemini-tool-stop":
+                    tc_first["index"] = 0
+                    tc_second["index"] = 0
+
+                await _maybe_delay()
+                yield _sse_line(
+                    _maybe_add_usage(
+                        {
+                            "id": completion_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": MODEL_NAME,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {"tool_calls": [tc_first]},
+                                    "finish_reason": None,
+                                }
+                            ],
+                        }
+                    )
+                )
+                await _maybe_delay()
+                yield _sse_line(
+                    _maybe_add_usage(
+                        {
+                            "id": completion_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": MODEL_NAME,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {"tool_calls": [tc_second]},
+                                    "finish_reason": None,
+                                }
+                            ],
+                        }
+                    )
+                )
+                terminal_reason = "stop" if quirk == "gemini-tool-stop" else "tool_calls"
+            else:
+                for piece in _split_into_chunks(echo_text, min_chunks=3):
+                    await _maybe_delay()
+                    yield _sse_line(
+                        _maybe_add_usage(
+                            {
+                                "id": completion_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": MODEL_NAME,
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {"content": piece},
+                                        "finish_reason": None,
+                                    }
+                                ],
+                            }
+                        )
+                    )
+                terminal_reason = "stop"
+
+            await _maybe_delay()
+            yield _sse_line(
+                _maybe_add_usage(
+                    {
+                        "id": completion_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": MODEL_NAME,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {},
+                                "finish_reason": terminal_reason,
+                            }
+                        ],
+                    }
+                )
+            )
+
+            if include_usage:
+                yield _sse_line(
+                    {
+                        "id": completion_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": MODEL_NAME,
+                        "choices": [],
+                        "usage": usage,
+                    }
+                )
+
+            yield "data: [DONE]\n\n"
+            completed = True
+        except (asyncio.CancelledError, GeneratorExit):
+            raise
+        finally:
+            if not completed:
+                _STATS["streams_aborted"] += 1
+
+    stream_headers = {
+        "Cache-Control": "no-cache",
+        "X-Accel-Buffering": "no",
+        **inspect_hdrs,
+    }
     return StreamingResponse(
         event_stream(),
         media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",
-        },
+        headers=stream_headers,
     )

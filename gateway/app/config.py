@@ -10,6 +10,7 @@ class Settings(BaseSettings):
     providers_config: str
     default_provider: str = "mock-a"
     upstream_timeout_seconds: float = 60.0
+    allow_mock_headers: bool = False
 
     @property
     def providers(self) -> list[ProviderConfig]:

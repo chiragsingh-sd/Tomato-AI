@@ -1,19 +1,22 @@
+import asyncio
 from contextlib import asynccontextmanager
 import json
 import logging
 import re
+import uuid
 
-import httpx
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.background import BackgroundTask
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from app.adapters import OpenAICompatibleAdapter, ProviderAdapter
 from app.config import get_settings
 from app.db import create_pool
 from app.errors import openai_error
 from shared.keys import hash_api_key
+from shared.providers import ProviderConfig
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 # Prevent httpx/httpcore from ever logging headers or URLs at debug level.
@@ -22,10 +25,55 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger("gateway")
 
 _UNSAFE_LOG_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+_ALLOWED_PASSTHROUGH_HEADERS = frozenset(
+    {
+        "x-mock-delay-ms",
+        "x-mock-force-tool",
+        "x-mock-quirk",
+        "x-mock-inspect",
+    }
+)
 
 
 def _sanitize_for_log(value: str, max_len: int = 64) -> str:
     return _UNSAFE_LOG_CHARS.sub("", value)[:max_len]
+
+
+def _tomato_headers(trace_id: str, provider_name: str | None = None) -> dict[str, str]:
+    headers = {"X-Tomato-Trace-Id": trace_id}
+    if provider_name is not None:
+        headers["X-Tomato-Provider"] = provider_name
+        headers["X-Tomato-Cache"] = "MISS"
+        headers["X-Tomato-Fallback"] = "false"
+    return headers
+
+
+def _with_headers(resp: JSONResponse, headers: dict[str, str]) -> JSONResponse:
+    for key, value in headers.items():
+        resp.headers[key] = value
+    return resp
+
+
+def _resolve_provider_and_model(
+    requested_model: str,
+    providers: list[ProviderConfig],
+    default_provider_name: str,
+) -> tuple[ProviderConfig, str]:
+    """Select provider by exact model-owner match (or provider name), else default.
+
+    No fallback/policy logic in Stage 2A.
+    """
+    by_name = {p.name: p for p in providers}
+    if requested_model in by_name:
+        provider = by_name[requested_model]
+        return provider, provider.default_model
+
+    for provider in providers:
+        if requested_model in provider.models:
+            return provider, requested_model
+
+    default_provider = by_name[default_provider_name]
+    return default_provider, default_provider.default_model
 
 
 @asynccontextmanager
@@ -42,18 +90,21 @@ async def lifespan(app: FastAPI):
     app.state.providers = providers
     app.state.db_pool = await create_pool(settings.database_url)
 
-    # One shared httpx.AsyncClient per configured provider.
-    timeout = httpx.Timeout(settings.upstream_timeout_seconds, connect=10.0)
-    app.state.provider_clients = {
-        p.name: httpx.AsyncClient(base_url=p.url, timeout=timeout)
+    # One shared adapter (and underlying httpx.AsyncClient) per configured provider.
+    app.state.adapters = {
+        p.name: OpenAICompatibleAdapter(p, timeout_seconds=settings.upstream_timeout_seconds)
         for p in providers
     }
-    logger.info("gateway started default_provider=%s providers=%s", settings.default_provider, provider_names)
+    logger.info(
+        "gateway started default_provider=%s providers=%s",
+        settings.default_provider,
+        provider_names,
+    )
     try:
         yield
     finally:
-        for client in app.state.provider_clients.values():
-            await client.aclose()
+        for adapter in app.state.adapters.values():
+            await adapter.close()
         await app.state.db_pool.close()
         logger.info("gateway stopped")
 
@@ -75,8 +126,10 @@ async def validation_exception_handler(_request: Request, _exc: RequestValidatio
 
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(_request: Request, _exc: Exception) -> JSONResponse:
-    logger.exception("unhandled gateway error")
-    return openai_error(500, "Internal server error.", error_type="server_error", code="internal_error")
+    trace_id = str(uuid.uuid4())
+    logger.exception("unhandled gateway error trace_id=%s", trace_id)
+    resp = openai_error(500, "Internal server error.", error_type="server_error", code="internal_error")
+    return _with_headers(resp, _tomato_headers(trace_id))
 
 
 def _extract_bearer_token(auth_header: str | None) -> str | None:
@@ -138,7 +191,14 @@ async def list_models(request: Request):
     if auth_error is not None:
         return auth_error
 
-    model_ids = ["auto"] + [p.name for p in request.app.state.providers]
+    model_ids: list[str] = ["auto"]
+    seen: set[str] = {"auto"}
+    for provider in request.app.state.providers:
+        for model_id in provider.models:
+            if model_id not in seen:
+                seen.add(model_id)
+                model_ids.append(model_id)
+
     return {
         "object": "list",
         "data": [
@@ -155,116 +215,146 @@ async def list_models(request: Request):
 
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request):
+    trace_id = str(uuid.uuid4())
     team_id, auth_error = await _authenticate(request)
     if auth_error is not None:
-        return auth_error
+        return _with_headers(auth_error, _tomato_headers(trace_id))
 
     try:
         payload = await request.json()
     except (json.JSONDecodeError, ValueError):
-        return openai_error(400, "Request body must be valid JSON.", error_type="invalid_request_error")
+        return _with_headers(
+            openai_error(400, "Request body must be valid JSON.", error_type="invalid_request_error"),
+            _tomato_headers(trace_id),
+        )
 
     if not isinstance(payload, dict):
-        return openai_error(400, "Request body must be a JSON object.", error_type="invalid_request_error")
+        return _with_headers(
+            openai_error(400, "Request body must be a JSON object.", error_type="invalid_request_error"),
+            _tomato_headers(trace_id),
+        )
 
     raw_model = payload.get("model")
     if raw_model is not None and not isinstance(raw_model, str):
-        return openai_error(
-            400,
-            "'model' must be a string.",
-            error_type="invalid_request_error",
-            param="model",
+        return _with_headers(
+            openai_error(
+                400,
+                "'model' must be a string.",
+                error_type="invalid_request_error",
+                param="model",
+            ),
+            _tomato_headers(trace_id),
         )
-    model = raw_model if raw_model else "auto"
-    is_stream = bool(payload.get("stream", False))
-    provider_name = request.app.state.settings.default_provider
-    client: httpx.AsyncClient = request.app.state.provider_clients[provider_name]
 
-    # Never log API keys or message contents.
+    raw_stream = payload.get("stream", False)
+    if not isinstance(raw_stream, bool):
+        return _with_headers(
+            openai_error(
+                400,
+                "'stream' must be a boolean.",
+                error_type="invalid_request_error",
+                param="stream",
+            ),
+            _tomato_headers(trace_id),
+        )
+
+    requested_model = raw_model if raw_model else "auto"
+    is_stream = raw_stream
+    provider, resolved_model = _resolve_provider_and_model(
+        requested_model,
+        request.app.state.providers,
+        request.app.state.settings.default_provider,
+    )
+    adapter: ProviderAdapter = request.app.state.adapters[provider.name]
+    response_headers = _tomato_headers(trace_id, provider.name)
+
+    passthrough_headers = (
+        {
+            k: v
+            for k, v in request.headers.items()
+            if k.lower() in _ALLOWED_PASSTHROUGH_HEADERS
+        }
+        if request.app.state.settings.allow_mock_headers
+        else {}
+    )
+
+    # Never log API keys, provider keys, or message contents.
     logger.info(
-        "chat.completions team_id=%s provider=%s model=%s stream=%s",
+        "chat.completions trace_id=%s team_id=%s provider=%s model=%s stream=%s",
+        trace_id,
         team_id,
-        provider_name,
-        _sanitize_for_log(model),
+        provider.name,
+        _sanitize_for_log(resolved_model),
         is_stream,
     )
 
     if not is_stream:
-        try:
-            upstream_resp = await client.post("/v1/chat/completions", json=payload)
-        except httpx.HTTPError:
-            logger.warning("upstream request failed provider=%s", provider_name)
-            return openai_error(
-                status_code=502,
-                message=f"Upstream provider '{provider_name}' is unavailable.",
-                error_type="server_error",
-                code="upstream_error",
+        result = await adapter.chat_completion(
+            payload=payload,
+            resolved_model=resolved_model,
+            passthrough_headers=passthrough_headers,
+        )
+        if result.error_type is not None:
+            return _with_headers(
+                openai_error(
+                    status_code=result.status_code,
+                    message=result.error_message or "Upstream error.",
+                    error_type=result.error_type,
+                    code=result.error_code,
+                ),
+                response_headers,
             )
-
-        if upstream_resp.status_code >= 400:
-            err_type = "invalid_request_error" if upstream_resp.status_code < 500 else "server_error"
-            return openai_error(
-                status_code=upstream_resp.status_code,
-                message=f"Upstream provider '{provider_name}' returned status {upstream_resp.status_code}.",
-                error_type=err_type,
-                code="upstream_error",
-            )
-        try:
-            body = upstream_resp.json()
-        except ValueError:
-            logger.warning("upstream returned invalid json provider=%s", provider_name)
-            return openai_error(
-                status_code=502,
-                message=f"Upstream provider '{provider_name}' returned invalid JSON.",
-                error_type="server_error",
-                code="upstream_error",
-            )
-        return JSONResponse(status_code=upstream_resp.status_code, content=body)
-
-    # Streaming path: open the upstream stream and inspect status before returning SSE response.
-    req = client.build_request("POST", "/v1/chat/completions", json=payload)
-    try:
-        upstream_resp = await client.send(req, stream=True)
-    except httpx.HTTPError:
-        logger.warning("upstream stream failed provider=%s", provider_name)
-        return openai_error(
-            status_code=502,
-            message=f"Upstream provider '{provider_name}' is unavailable.",
-            error_type="server_error",
-            code="upstream_error",
+        merged_headers = {**response_headers, **result.headers}
+        return _with_headers(
+            JSONResponse(status_code=result.status_code, content=result.body),
+            merged_headers,
         )
 
-    if upstream_resp.status_code >= 400:
-        await upstream_resp.aclose()
-        err_type = "invalid_request_error" if upstream_resp.status_code < 500 else "server_error"
-        return openai_error(
-            status_code=upstream_resp.status_code,
-            message=f"Upstream provider '{provider_name}' returned status {upstream_resp.status_code}.",
-            error_type=err_type,
-            code="upstream_error",
+    error_result, sse_iter, close_upstream = await adapter.open_stream(
+        payload=payload,
+        resolved_model=resolved_model,
+        passthrough_headers=passthrough_headers,
+    )
+    if error_result is not None or sse_iter is None or close_upstream is None:
+        return _with_headers(
+            openai_error(
+                status_code=error_result.status_code if error_result else 502,
+                message=(error_result.error_message if error_result else None) or "Upstream error.",
+                error_type=(error_result.error_type if error_result else None) or "server_error",
+                code=error_result.error_code if error_result else "upstream_error",
+            ),
+            response_headers,
         )
 
-    closed = False
-
-    async def close_upstream() -> None:
-        nonlocal closed
-        if not closed:
-            closed = True
-            await upstream_resp.aclose()
-
-    async def stream_bytes():
+    async def stream_with_disconnect_guard():
         try:
-            async for chunk in upstream_resp.aiter_bytes():
+            async for chunk in sse_iter:
+                if await request.is_disconnected():
+                    logger.info(
+                        "chat.completions stream_disconnected trace_id=%s provider=%s",
+                        trace_id,
+                        provider.name,
+                    )
+                    break
                 yield chunk
+        except (asyncio.CancelledError, GeneratorExit):
+            logger.info(
+                "chat.completions stream_cancelled trace_id=%s provider=%s",
+                trace_id,
+                provider.name,
+            )
+            raise
         finally:
             await close_upstream()
 
+    stream_headers = {
+        **response_headers,
+        "Cache-Control": "no-cache",
+        "X-Accel-Buffering": "no",
+    }
     return StreamingResponse(
-        stream_bytes(),
+        stream_with_disconnect_guard(),
         media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",
-        },
+        headers=stream_headers,
         background=BackgroundTask(close_upstream),
     )

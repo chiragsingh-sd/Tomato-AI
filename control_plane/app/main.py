@@ -8,13 +8,14 @@ from pydantic import BaseModel, Field, ValidationError
 from app.config import get_settings
 from app.db import create_pool
 from shared.keys import generate_api_key
+from shared.migrate import run_migrations
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logger = logging.getLogger("control_plane")
 
 
 class EvalTeamRequest(BaseModel):
-    rpm: int | None = Field(default=None, ge=1)
+    rpm: int | None = Field(default=None, ge=1, le=1_000_000)
     budget_inr: float | None = Field(default=None, ge=0, le=9_999_999_999.99, allow_inf_nan=False)
     blocked_topics: list[str] | None = None
 
@@ -25,10 +26,12 @@ async def lifespan(app: FastAPI):
     app.state.settings = settings
     app.state.providers = settings.providers
     app.state.db_pool = await create_pool(settings.database_url)
+    applied = await run_migrations(app.state.db_pool, settings.migrations_dir)
     logger.info(
-        "control_plane started eval_hooks_enabled=%s providers=%s",
+        "control_plane started eval_hooks_enabled=%s providers=%s migrations_applied=%s",
         settings.eval_hooks_enabled,
         [p.name for p in app.state.providers],
+        applied,
     )
     try:
         yield

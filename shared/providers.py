@@ -6,10 +6,20 @@ import json
 class ProviderConfig:
     name: str
     url: str
+    api_key_env: str | None = None
+    default_model: str = ""
+    models: tuple[str, ...] = ()
+    reasoning_effort_default: str | None = None
+    strip_fields: tuple[str, ...] = ()
+    strip_message_name: bool = False
+    kind: str = "openai_compat"
 
 
 def parse_providers(raw: str) -> list[ProviderConfig]:
-    """Parse PROVIDERS_CONFIG JSON array into validated ProviderConfig objects."""
+    """Parse PROVIDERS_CONFIG JSON array into validated ProviderConfig objects.
+
+    Backward-compatible with Stage 1 entries containing only 'name' and 'url'.
+    """
     data = json.loads(raw)
     if not isinstance(data, list) or not data:
         raise ValueError("PROVIDERS_CONFIG must be a non-empty JSON list.")
@@ -26,5 +36,60 @@ def parse_providers(raw: str) -> list[ProviderConfig]:
         if name in seen:
             raise ValueError(f"Duplicate provider name: {name}")
         seen.add(name)
-        providers.append(ProviderConfig(name=name, url=url))
+
+        api_key_env = item.get("api_key_env")
+        if api_key_env is not None:
+            api_key_env = str(api_key_env).strip() or None
+
+        raw_default_model = item.get("default_model")
+        raw_models = item.get("models")
+        if raw_models is None:
+            default_model = str(raw_default_model or f"{name}-model").strip()
+            models = (default_model,)
+        elif isinstance(raw_models, list) and raw_models:
+            models = tuple(str(m).strip() for m in raw_models if str(m).strip())
+            if not models:
+                raise ValueError(f"Provider '{name}' field 'models' must be a non-empty list.")
+            if raw_default_model is None or not str(raw_default_model).strip():
+                default_model = models[0]
+            else:
+                default_model = str(raw_default_model).strip()
+                if default_model not in models:
+                    raise ValueError(
+                        f"Provider '{name}' default_model '{default_model}' must be in 'models'."
+                    )
+        else:
+            raise ValueError(f"Provider '{name}' field 'models' must be a non-empty list.")
+
+        reasoning_effort_default = item.get("reasoning_effort_default")
+        if reasoning_effort_default is not None:
+            reasoning_effort_default = str(reasoning_effort_default).strip() or None
+
+        raw_strip = item.get("strip_fields")
+        if raw_strip is None:
+            strip_fields: tuple[str, ...] = ()
+        elif isinstance(raw_strip, list):
+            strip_fields = tuple(str(f).strip() for f in raw_strip if str(f).strip())
+        else:
+            raise ValueError(f"Provider '{name}' field 'strip_fields' must be a list.")
+
+        raw_strip_name = item.get("strip_message_name", False)
+        if not isinstance(raw_strip_name, bool):
+            raise ValueError(f"Provider '{name}' field 'strip_message_name' must be a boolean.")
+        strip_message_name = raw_strip_name
+        kind = str(item.get("kind") or "openai_compat").strip()
+
+        providers.append(
+            ProviderConfig(
+                name=name,
+                url=url,
+                api_key_env=api_key_env,
+                default_model=default_model,
+                models=models,
+                reasoning_effort_default=reasoning_effort_default,
+                strip_fields=strip_fields,
+                strip_message_name=strip_message_name,
+                kind=kind,
+            )
+        )
     return providers
