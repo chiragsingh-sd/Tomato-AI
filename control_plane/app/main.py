@@ -323,3 +323,12 @@ async def reset_providers_health(request: Request) -> dict[str, str]:
         await redis.delete(*keys_to_delete)
     logger.info("eval.providers.health.reset count=%s", len(request.app.state.providers))
     return {"status": "ok"}
+
+
+@app.delete("/api/eval/cache")
+async def clear_eval_cache(request: Request) -> dict[str, str]:
+    _require_eval_hooks(request)
+    async with request.app.state.db_pool.acquire() as conn:
+        await conn.execute("DELETE FROM response_cache")
+    logger.info("eval.cache.cleared")
+    return {"status": "ok"}

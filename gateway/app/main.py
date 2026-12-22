@@ -17,6 +17,14 @@ from starlette.background import BackgroundTask
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.adapters import OpenAICompatibleAdapter, ProviderAdapter
+from app.cache import (
+    LocalHashEmbedder,
+    ResponseCache,
+    compute_cache_key,
+    compute_scope_hash,
+    is_cache_eligible,
+    parse_cache_bypass,
+)
 from app.config import get_settings
 from app.db import create_pool
 from app.errors import openai_error
@@ -71,11 +79,12 @@ def _tomato_headers(
     provider_name: str | None = None,
     fallback: bool = False,
     attempts: list[str] | None = None,
+    cache_status: str = "MISS",
 ) -> dict[str, str]:
     headers = {"X-Tomato-Trace-Id": trace_id}
     if provider_name is not None:
         headers["X-Tomato-Provider"] = provider_name
-        headers["X-Tomato-Cache"] = "MISS"
+        headers["X-Tomato-Cache"] = cache_status
         headers["X-Tomato-Fallback"] = "true" if fallback else "false"
     if attempts is not None:
         headers["X-Tomato-Attempts"] = ",".join(attempts)
@@ -118,6 +127,12 @@ async def lifespan(app: FastAPI):
     app.state.usd_to_inr_rate = parse_usd_to_inr_rate(settings.usd_to_inr_rate)
     app.state.providers = providers
     app.state.db_pool = await create_pool(settings.database_url)
+    app.state.cache = ResponseCache(
+        db_pool=app.state.db_pool,
+        embedder=LocalHashEmbedder(dim=64),
+        ttl_seconds=settings.cache_ttl_seconds,
+        similarity_threshold=settings.cache_similarity_threshold,
+    )
     app.state.redis = Redis.from_url(settings.redis_url, decode_responses=True)
     app.state.rate_limiter = RateLimiter(app.state.redis)
     app.state.cb = CircuitBreakerStore(
@@ -409,6 +424,17 @@ async def chat_completions(request: Request):
         )
 
     try:
+        cache_bypass = parse_cache_bypass(
+            request.headers.get("x-tomato-cache-control"),
+            request.headers.get("cache-control"),
+        )
+    except ValueError as exc:
+        return _with_headers(
+            openai_error(400, str(exc), error_type="invalid_request_error", param="X-Tomato-Cache-Control"),
+            _tomato_headers(trace_id),
+        )
+
+    try:
         payload = await request.json()
     except (json.JSONDecodeError, ValueError):
         return _with_headers(
@@ -524,6 +550,39 @@ async def chat_completions(request: Request):
 
     passthrough_headers = filter_passthrough_headers(request.headers, settings.allow_mock_headers)
 
+    cache_status = "BYPASS" if cache_bypass else "MISS"
+    cache_eligible = is_cache_eligible(
+        payload=payload,
+        is_stream=is_stream,
+        allow_mock_headers=settings.allow_mock_headers,
+        passthrough_headers=passthrough_headers,
+    )
+    cache: ResponseCache = request.app.state.cache
+    scope_hash = compute_scope_hash(requested_model, candidates, payload)
+    cache_key = compute_cache_key(team_id, scope_hash, payload.get("messages"))
+
+    # Cache check runs strictly AFTER RPM -> blocked_topics -> budget.
+    if settings.cache_enabled and not cache_bypass and cache_eligible:
+        hit = await cache.lookup(team_id, scope_hash, cache_key, payload.get("messages"))
+        if hit is not None:
+            logger.info(
+                "chat.cache trace_id=%s team_id=%s provider=%s status=%s",
+                trace_id,
+                team_id,
+                hit.provider,
+                hit.status,
+            )
+            return _with_headers(
+                JSONResponse(status_code=200, content=hit.response_body),
+                _tomato_headers(
+                    trace_id,
+                    hit.provider,
+                    fallback=False,
+                    attempts=["cache"],
+                    cache_status=hit.status,
+                ),
+            )
+
     deadline = time.monotonic() + settings.total_request_deadline_seconds
     attempts: list[str] = []
     attempted_statuses: list[int] = []
@@ -592,6 +651,7 @@ async def chat_completions(request: Request):
                     attempts.append(f"{provider.name}:{result.status_code}")
                     used_fallback = fallback_used or (provider.name != first_provider_name)
                     if isinstance(result.body, dict):
+                        usage_dict = result.body.get("usage")
                         await _record_usage_ledger(
                             request.app.state.db_pool,
                             request.app.state.usd_to_inr_rate,
@@ -599,8 +659,25 @@ async def chat_completions(request: Request):
                             team_id,
                             provider.name,
                             resolved_model,
-                            result.body.get("usage"),
+                            usage_dict,
                         )
+                        if settings.cache_enabled and not cache_bypass and cache_eligible and not used_fallback:
+                            tok = (
+                                extract_billable_tokens(usage_dict)
+                                if isinstance(usage_dict, dict)
+                                else None
+                            )
+                            await cache.store(
+                                team_id=team_id,
+                                scope_hash=scope_hash,
+                                cache_key=cache_key,
+                                messages=payload.get("messages"),
+                                response_body=result.body,
+                                provider=provider.name,
+                                model_id=resolved_model,
+                                prompt_tokens=tok.prompt_tokens if tok else 0,
+                                billable_output_tokens=tok.billable_output_tokens if tok else 0,
+                            )
                     _log_attempt(
                         trace_id,
                         team_id,
@@ -613,7 +690,13 @@ async def chat_completions(request: Request):
                         cb_state,
                     )
                     resp_headers = {
-                        **_tomato_headers(trace_id, provider.name, fallback=used_fallback, attempts=attempts),
+                        **_tomato_headers(
+                            trace_id,
+                            provider.name,
+                            fallback=used_fallback,
+                            attempts=attempts,
+                            cache_status=cache_status,
+                        ),
                         **result.headers,
                     }
                     return _with_headers(JSONResponse(status_code=result.status_code, content=result.body), resp_headers)
@@ -923,7 +1006,13 @@ async def chat_completions(request: Request):
                         )
 
             stream_headers = {
-                **_tomato_headers(trace_id, provider.name, fallback=used_fallback, attempts=attempts),
+                **_tomato_headers(
+                    trace_id,
+                    provider.name,
+                    fallback=used_fallback,
+                    attempts=attempts,
+                    cache_status=cache_status,
+                ),
                 "Cache-Control": "no-cache",
                 "X-Accel-Buffering": "no",
             }
