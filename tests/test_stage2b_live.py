@@ -40,7 +40,7 @@ ORDER_TOOL = [
 
 def _create_team_key() -> str:
     resp = httpx.post(f"{BASE_URL}/api/eval/team", timeout=10.0)
-    assert resp.status_code == 201, f"status={resp.status_code} body={resp.text}"
+    assert resp.status_code == 200, f"status={resp.status_code} body={resp.text}"
     return resp.json()["api_key"]
 
 

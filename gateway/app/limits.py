@@ -1,4 +1,4 @@
-"""Per-team RPM rate limiter, blocked_topics guardrail, and USD->INR conversion helpers."""
+"""Per-key RPM rate limiter, blocked_topics guardrail, and USD->INR conversion helpers."""
 
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import logging
@@ -15,7 +15,7 @@ _INR_QUANT = Decimal("0.000001")
 _USD_QUANT = Decimal("0.00000001")
 
 # Atomic fixed-window RPM limiter.
-# KEYS[1] = rpm:{team_id}:{minute_bucket}
+# KEYS[1] = rpm:key:{key_id}:{minute_bucket}
 # ARGV[1] = limit (int), ARGV[2] = ttl_seconds (int)
 # Returns {allowed (1|0), current_count, ttl_seconds}
 _RPM_SCRIPT = """
@@ -105,26 +105,26 @@ def find_blocked_topic(messages: Any, blocked_topics: list[str] | None) -> str |
 
 
 class RateLimiter:
-    """Redis-backed per-team fixed-window RPM limiter (fails open on RedisError)."""
+    """Redis-backed per-key fixed-window RPM limiter (fails open on RedisError)."""
 
     def __init__(self, redis: Redis) -> None:
         self._redis = redis
 
-    async def check_rpm(self, team_id: int, rpm_limit: int | None) -> tuple[bool, int]:
+    async def check_rpm(self, key_id: int, rpm_limit: int | None) -> tuple[bool, int]:
         """Return (allowed, retry_after_seconds).
 
-        When rpm_limit is None, the team is unlimited.
+        When rpm_limit is None, the key is unlimited.
         Fails open on RedisError so a Redis blip never bricks the gateway.
         """
         if rpm_limit is None:
             return True, 0
         bucket = int(time.time()) // 60
-        key = f"rpm:{team_id}:{bucket}"
+        key = f"rpm:key:{key_id}:{bucket}"
         try:
             res = await self._redis.eval(_RPM_SCRIPT, 1, key, str(rpm_limit), "65")
             allowed = int(res[0]) == 1
             ttl = max(1, int(res[2]))
             return allowed, 0 if allowed else ttl
         except RedisError:
-            logger.warning("redis error in check_rpm team_id=%s failing open", team_id)
+            logger.warning("redis error in check_rpm key_id=%s failing open", key_id)
             return True, 0

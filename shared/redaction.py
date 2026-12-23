@@ -137,6 +137,153 @@ def merge_redaction_counts(*dicts: dict[str, int]) -> dict[str, int]:
     return merged
 
 
+def _redact_json_value(value: Any) -> tuple[Any, dict[str, int], bool]:
+    """Recursively redact strings inside parsed JSON while keeping structure valid."""
+    if isinstance(value, str):
+        redacted, counts = redact_text(value)
+        return redacted, counts, bool(counts)
+    if isinstance(value, list):
+        counts: dict[str, int] = {}
+        changed = False
+        out: list[Any] = []
+        for item in value:
+            new_item, item_counts, item_changed = _redact_json_value(item)
+            out.append(new_item)
+            if item_changed:
+                changed = True
+                counts = merge_redaction_counts(counts, item_counts)
+        return (out if changed else value), counts, changed
+    if isinstance(value, dict):
+        counts = {}
+        changed = False
+        out_dict: dict[str, Any] = {}
+        for k, v in value.items():
+            new_v, v_counts, v_changed = _redact_json_value(v)
+            out_dict[k] = new_v
+            if v_changed:
+                changed = True
+                counts = merge_redaction_counts(counts, v_counts)
+        return (out_dict if changed else value), counts, changed
+    return value, {}, False
+
+
+def _redact_arguments_string(args: str) -> tuple[str, dict[str, int], bool]:
+    """Redact PII/secrets in a tool/function call arguments string.
+
+    Preserves valid JSON structure when parseable; falls back to raw text redaction.
+    """
+    try:
+        parsed = json.loads(args)
+    except ValueError:
+        redacted, counts = redact_text(args)
+        return redacted, counts, bool(counts)
+    redacted_obj, counts, changed = _redact_json_value(parsed)
+    if not changed:
+        return args, {}, False
+    return json.dumps(redacted_obj, ensure_ascii=False), counts, True
+
+
+def redact_messages(messages: Any) -> tuple[Any, dict[str, int]]:
+    """Redact PII and secrets across every OpenAI message BEFORE leaving the gateway.
+
+    Covers:
+    - content strings (all roles including system, user, assistant, tool, developer)
+    - content list items with type == "text"
+    - tool_calls[].function.arguments (JSON-aware)
+    - legacy function_call.arguments (JSON-aware)
+
+    Never mutates input dicts/lists. Preserves tool_call metadata such as
+    id, type, extra_content, and thought_signature untouched.
+    """
+    if not isinstance(messages, list):
+        return messages, {}
+
+    total_counts: dict[str, int] = {}
+    any_changed = False
+    out_messages: list[Any] = []
+
+    for msg in messages:
+        if not isinstance(msg, dict):
+            out_messages.append(msg)
+            continue
+
+        msg_changed = False
+        new_msg = msg
+
+        content = msg.get("content")
+        if isinstance(content, str):
+            redacted_content, counts = redact_text(content)
+            if counts:
+                if not msg_changed:
+                    new_msg = dict(msg)
+                    msg_changed = True
+                new_msg["content"] = redacted_content
+                total_counts = merge_redaction_counts(total_counts, counts)
+        elif isinstance(content, list):
+            parts_changed = False
+            new_parts: list[Any] = []
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+                    redacted_text, counts = redact_text(part["text"])
+                    if counts:
+                        part_copy = dict(part)
+                        part_copy["text"] = redacted_text
+                        new_parts.append(part_copy)
+                        parts_changed = True
+                        total_counts = merge_redaction_counts(total_counts, counts)
+                        continue
+                new_parts.append(part)
+            if parts_changed:
+                if not msg_changed:
+                    new_msg = dict(msg)
+                    msg_changed = True
+                new_msg["content"] = new_parts
+
+        tool_calls = msg.get("tool_calls")
+        if isinstance(tool_calls, list):
+            tcs_changed = False
+            new_tcs: list[Any] = []
+            for tc in tool_calls:
+                if isinstance(tc, dict) and isinstance(tc.get("function"), dict):
+                    fn = tc["function"]
+                    raw_args = fn.get("arguments")
+                    if isinstance(raw_args, str):
+                        redacted_args, counts, arg_changed = _redact_arguments_string(raw_args)
+                        if arg_changed:
+                            fn_copy = dict(fn)
+                            fn_copy["arguments"] = redacted_args
+                            tc_copy = dict(tc)
+                            tc_copy["function"] = fn_copy
+                            new_tcs.append(tc_copy)
+                            tcs_changed = True
+                            total_counts = merge_redaction_counts(total_counts, counts)
+                            continue
+                new_tcs.append(tc)
+            if tcs_changed:
+                if not msg_changed:
+                    new_msg = dict(msg)
+                    msg_changed = True
+                new_msg["tool_calls"] = new_tcs
+
+        function_call = msg.get("function_call")
+        if isinstance(function_call, dict) and isinstance(function_call.get("arguments"), str):
+            redacted_args, counts, arg_changed = _redact_arguments_string(function_call["arguments"])
+            if arg_changed:
+                if not msg_changed:
+                    new_msg = dict(msg)
+                    msg_changed = True
+                fc_copy = dict(function_call)
+                fc_copy["arguments"] = redacted_args
+                new_msg["function_call"] = fc_copy
+                total_counts = merge_redaction_counts(total_counts, counts)
+
+        if msg_changed:
+            any_changed = True
+        out_messages.append(new_msg)
+
+    return (out_messages if any_changed else messages), total_counts
+
+
 def extract_prompt_text(messages: Any) -> str:
     """Flatten OpenAI messages into plain text for trace preview generation."""
     if not isinstance(messages, list):

@@ -18,7 +18,7 @@ def _create_team(payload: dict | None = None, send_empty_body: bool = False) -> 
         resp = httpx.post(f"{BASE_URL}/api/eval/team", timeout=10.0)
     else:
         resp = httpx.post(f"{BASE_URL}/api/eval/team", json=payload, timeout=10.0)
-    assert resp.status_code == 201, resp.text
+    assert resp.status_code == 200, resp.text
     body = resp.json()
     assert isinstance(body.get("api_key"), str) and body["api_key"].startswith("tmt_")
     return body["api_key"]
@@ -37,7 +37,7 @@ def test_eval_team_accepts_no_body_and_empty_body():
     key_empty_body = _create_team(send_empty_body=True)
     key_empty_json = _create_team(payload={})
     key_with_limits = _create_team(
-        payload={"rpm": 60, "budget_inr": 500.0, "blocked_topics": ["politics"]}
+        payload={"rpm": 60, "budget_inr": 100.0, "blocked_topics": ["politics"]}
     )
     assert len({key_no_body, key_empty_body, key_empty_json, key_with_limits}) == 4
 
@@ -67,7 +67,7 @@ def test_models_endpoint_requires_auth():
 
 
 def test_chat_completions_non_streaming_sdk():
-    api_key = _create_team({"rpm": 120, "budget_inr": 1000})
+    api_key = _create_team({"rpm": 120, "budget_inr": 100})
     client = OpenAI(base_url=f"{BASE_URL}/v1", api_key=api_key)
 
     resp = client.chat.completions.create(
@@ -212,7 +212,7 @@ def test_revoked_key_returns_401():
 
 
 def test_key_is_hashed_in_database():
-    raw_key = _create_team({"rpm": 30, "budget_inr": 250.5, "blocked_topics": ["spam"]})
+    raw_key = _create_team({"rpm": 30, "budget_inr": 50.5, "blocked_topics": ["spam"]})
     expected_hash = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
     expected_prefix = raw_key[:12]
 

@@ -40,7 +40,7 @@ def _create_team(payload: dict | None = None) -> str:
         resp = httpx.post(f"{BASE_URL}/api/eval/team", timeout=10.0)
     else:
         resp = httpx.post(f"{BASE_URL}/api/eval/team", json=payload, timeout=10.0)
-    assert resp.status_code == 201, resp.text
+    assert resp.status_code == 200, resp.text
     return resp.json()["api_key"]
 
 

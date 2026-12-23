@@ -121,6 +121,43 @@ def _pick_tool_name(payload: dict[str, Any], request: Request, last_user: str) -
     return None
 
 
+_INSPECT_PII_RES = (
+    re.compile(r"\btmt_[A-Za-z0-9_-]{6,}\b"),
+    re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
+    re.compile(r"(?<!\d)\d{3}-\d{2}-\d{4}(?!\d)"),
+    re.compile(r"\b[A-Z]{5}\d{4}[A-Z]\b"),
+    re.compile(r"(?<!\d)[2-9]\d{3}[\s-]?\d{4}[\s-]?\d{4}(?!\d)"),
+    re.compile(
+        r"(?<!\d)(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)[\s.-]?|\d{3}[\s.-])\d{3}[\s.-]\d{4}(?!\d)|(?<!\d)(?:\+91[\s.-]?)?[6-9]\d{9}(?!\d)"
+    ),
+)
+
+
+def _collect_message_texts(messages: list[dict[str, Any]]) -> list[str]:
+    texts: list[str] = []
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        content = m.get("content")
+        if isinstance(content, str):
+            texts.append(content)
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+                    texts.append(part["text"])
+        tcs = m.get("tool_calls")
+        if isinstance(tcs, list):
+            for tc in tcs:
+                if isinstance(tc, dict) and isinstance(tc.get("function"), dict):
+                    args = tc["function"].get("arguments")
+                    if isinstance(args, str):
+                        texts.append(args)
+        fc = m.get("function_call")
+        if isinstance(fc, dict) and isinstance(fc.get("arguments"), str):
+            texts.append(fc["arguments"])
+    return texts
+
+
 def _inspect_headers(payload: dict[str, Any], request: Request) -> dict[str, str]:
     if request.headers.get("x-mock-inspect", "").lower() != "true":
         return {}
@@ -132,12 +169,27 @@ def _inspect_headers(payload: dict[str, Any], request: Request) -> dict[str, str
         and any(isinstance(tc, dict) and "extra_content" in tc for tc in m["tool_calls"])
         for m in messages
     )
+    saw_thought_sig = any(
+        isinstance(m, dict)
+        and isinstance(m.get("tool_calls"), list)
+        and any(
+            isinstance(tc, dict) and ("extra_content" in tc or "thought_signature" in tc)
+            for tc in m["tool_calls"]
+        )
+        for m in messages
+    )
     saw_reasoning = "reasoning_effort" in payload
+    all_texts = _collect_message_texts(messages)
+    saw_unredacted_pii = any(rx.search(text) for text in all_texts for rx in _INSPECT_PII_RES)
+    saw_placeholder = any("[REDACTED_" in text for text in all_texts)
     return {
         "X-Mock-Saw-Fields": ",".join(sorted(payload.keys())),
         "X-Mock-Saw-Message-Name": "true" if saw_name else "false",
         "X-Mock-Saw-Extra-Content": "true" if saw_extra else "false",
+        "X-Mock-Saw-Thought-Signature": "true" if saw_thought_sig else "false",
         "X-Mock-Saw-Reasoning-Effort": "true" if saw_reasoning else "false",
+        "X-Mock-Saw-Unredacted-PII": "true" if saw_unredacted_pii else "false",
+        "X-Mock-Saw-Placeholder": "true" if saw_placeholder else "false",
     }
 
 
@@ -217,6 +269,9 @@ async def chat_completions(request: Request):
     delay_ms = _parse_delay_ms(request)
     thinking_tokens = _parse_thinking_tokens(request)
     quirk = request.headers.get("x-mock-quirk", "").strip().lower()
+    if quirk == "emit-secret":
+        # Synthetic upstream-emitted secret so output guardrail tests don't rely on echoing raw user PII.
+        echo_text = "upstream leak " + "tmt_" + "EvalOutRedact88" + " and evalout@example.com"
     tool_name = _pick_tool_name(payload, request, echo_text)
     inspect_hdrs = _inspect_headers(payload, request)
 

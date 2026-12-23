@@ -146,6 +146,29 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                     cleaned_messages.append(msg)
             prepared["messages"] = cleaned_messages
 
+        if self.provider.strip_tool_call_extra_content and isinstance(prepared.get("messages"), list):
+            cleaned_messages = []
+            for msg in prepared["messages"]:
+                if isinstance(msg, dict) and isinstance(msg.get("tool_calls"), list):
+                    tcs_changed = False
+                    new_tcs = []
+                    for tc in msg["tool_calls"]:
+                        if isinstance(tc, dict) and ("extra_content" in tc or "thought_signature" in tc):
+                            tc_copy = dict(tc)
+                            tc_copy.pop("extra_content", None)
+                            tc_copy.pop("thought_signature", None)
+                            new_tcs.append(tc_copy)
+                            tcs_changed = True
+                        else:
+                            new_tcs.append(tc)
+                    if tcs_changed:
+                        msg_copy = dict(msg)
+                        msg_copy["tool_calls"] = new_tcs
+                        cleaned_messages.append(msg_copy)
+                        continue
+                cleaned_messages.append(msg)
+            prepared["messages"] = cleaned_messages
+
         if self.provider.reasoning_effort_default and "reasoning_effort" not in prepared:
             prepared["reasoning_effort"] = self.provider.reasoning_effort_default
 

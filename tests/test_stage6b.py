@@ -51,7 +51,7 @@ def _create_team(payload: dict | None = None) -> tuple[int, str]:
         json=payload if payload is not None else {},
         timeout=10.0,
     )
-    assert resp.status_code == 201, resp.text
+    assert resp.status_code == 200, resp.text
     body = resp.json()
     return int(body["team_id"]), body["api_key"]
 
@@ -236,8 +236,8 @@ def test_non_stream_block_bills_skips_cache_and_traces_output_blocked():
 
 @pytest.mark.skipif(os.getenv("TEST_HOOKS_DISABLED") == "1", reason="Requires EVAL_HOOKS_ENABLED=true")
 def test_non_stream_redact_redacts_body_bills_and_skips_cache():
-    fake_key = "tmt_" + "OutRedactKey77"
-    fake_email = "outredact6b@example.com"
+    fake_key = "tmt_" + "EvalOutRedact88"
+    fake_email = "evalout@example.com"
     tid, api_key = _create_team(
         {
             "budget_inr": 100,
@@ -248,8 +248,8 @@ def test_non_stream_redact_redacts_body_bills_and_skips_cache():
 
     resp = httpx.post(
         f"{BASE_URL}/v1/chat/completions",
-        headers={"Authorization": f"Bearer {api_key}"},
-        json={"model": "auto", "messages": [{"role": "user", "content": f"leak {fake_key} and {fake_email}"}]},
+        headers={"Authorization": f"Bearer {api_key}", "X-Mock-Quirk": "emit-secret"},
+        json={"model": "auto", "messages": [{"role": "user", "content": "emit a synthetic secret"}]},
         timeout=10.0,
     )
     assert resp.status_code == 200, resp.text

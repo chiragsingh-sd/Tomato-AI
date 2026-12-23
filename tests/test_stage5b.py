@@ -58,7 +58,7 @@ def _create_team(payload: dict | None = None) -> tuple[int, str]:
         json=payload if payload is not None else {},
         timeout=10.0,
     )
-    assert resp.status_code == 201, resp.text
+    assert resp.status_code == 200, resp.text
     body = resp.json()
     return int(body["team_id"]), body["api_key"]
 

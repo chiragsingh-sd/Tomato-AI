@@ -47,6 +47,7 @@ from app.resilience import (
     compute_backoff_seconds,
 )
 from app.routing import (
+    Candidate,
     build_candidate_chain,
     build_candidates_from_policy,
     default_chain,
@@ -57,12 +58,18 @@ from app.routing import (
 from app.tracing import TraceEmitter
 from shared.keys import hash_api_key
 from shared.pricing import calculate_cost_usd, extract_billable_tokens
-from shared.redaction import extract_prompt_text, extract_response_text
+from shared.redaction import (
+    extract_prompt_text,
+    extract_response_text,
+    merge_redaction_counts,
+    redact_messages,
+)
 
 
 @dataclass(frozen=True)
 class TeamContext:
     team_id: int
+    key_id: int
     routing_policy: str | None
     rpm: int | None
     budget_inr: Decimal | None
@@ -310,7 +317,7 @@ async def _authenticate(request: Request) -> tuple[TeamContext | None, JSONRespo
     async with request.app.state.db_pool.acquire() as conn:
         row = await conn.fetchrow(
             """
-            SELECT ak.team_id, t.routing_policy, t.rpm, t.budget_inr, t.spent_inr, t.blocked_topics,
+            SELECT ak.id AS key_id, ak.team_id, t.routing_policy, t.rpm, t.budget_inr, t.spent_inr, t.blocked_topics,
                    t.output_guardrail_mode, t.blocked_output_topics, t.redact_output_secrets
             FROM api_keys ak
             JOIN teams t ON t.id = ak.team_id
@@ -332,6 +339,7 @@ async def _authenticate(request: Request) -> tuple[TeamContext | None, JSONRespo
     return (
         TeamContext(
             team_id=int(row["team_id"]),
+            key_id=int(row["key_id"]),
             routing_policy=row["routing_policy"],
             rpm=int(row["rpm"]) if row["rpm"] is not None else None,
             budget_inr=Decimal(str(row["budget_inr"])) if row["budget_inr"] is not None else None,
@@ -583,9 +591,9 @@ async def chat_completions(request: Request):
     raw_prompt_text = extract_prompt_text(payload.get("messages"))
     req_model_for_trace = raw_model if raw_model else "auto"
 
-    # Check order: RPM -> blocked_topics -> budget (before any upstream call).
+    # Check order: RPM (per key) -> blocked_topics -> redact PII -> budget (before any upstream call).
     rate_limiter: RateLimiter = request.app.state.rate_limiter
-    allowed, retry_after_s = await rate_limiter.check_rpm(team_id, team.rpm)
+    allowed, retry_after_s = await rate_limiter.check_rpm(team.key_id, team.rpm)
     if not allowed:
         logger.info("chat.rejected trace_id=%s team_id=%s outcome=rpm_limit", trace_id, team_id)
         await tracer.emit_trace(
@@ -604,7 +612,7 @@ async def chat_completions(request: Request):
         return _with_headers(
             openai_error(
                 status_code=429,
-                message="Team rate limit (RPM) exceeded.",
+                message="API key rate limit (RPM) exceeded.",
                 error_type="rate_limit_error",
                 code="rate_limit_exceeded",
             ),
@@ -636,6 +644,13 @@ async def chat_completions(request: Request):
             _tomato_headers(trace_id),
         )
 
+    # Redact PII/secrets across EVERY message (including tool results & tool call args)
+    # BEFORE anything leaves the gateway (providers, cache, embeddings, logs, traces).
+    redacted_messages, input_redacted_counts = redact_messages(payload.get("messages"))
+    if input_redacted_counts:
+        payload = {**payload, "messages": redacted_messages}
+        raw_prompt_text = extract_prompt_text(payload.get("messages"))
+
     if team.budget_inr is not None and team.spent_inr >= team.budget_inr:
         logger.info("chat.rejected trace_id=%s team_id=%s outcome=budget_exceeded", trace_id, team_id)
         await tracer.emit_trace(
@@ -648,6 +663,7 @@ async def chat_completions(request: Request):
             latency_ms=int((time.monotonic() - req_start) * 1000),
             error_code="budget_exceeded",
             raw_prompt=raw_prompt_text,
+            extra_redacted_counts=input_redacted_counts or None,
         )
         hdrs = _tomato_headers(trace_id)
         hdrs["X-Should-Retry"] = "false"
@@ -702,12 +718,23 @@ async def chat_completions(request: Request):
         providers=request.app.state.providers,
         allow_fallback=allow_fallback,
     )
+    if chaos_fail_providers and allow_fallback:
+        if all(c.provider.name in chaos_fail_providers for c in candidates):
+            existing_names = {c.provider.name for c in candidates}
+            for prov in request.app.state.providers:
+                if prov.name not in existing_names and prov.name not in chaos_fail_providers:
+                    candidates.append(Candidate(provider=prov, model=prov.default_model))
     first_provider_name = candidates[0].provider.name
 
     passthrough_headers = filter_passthrough_headers(request.headers, settings.allow_mock_headers)
 
-    # When output guardrails or X-Tomato-Chaos are active, bypass both cache lookup and store.
-    effective_cache_bypass = cache_bypass or guardrail_active or bool(chaos_fail_providers)
+    # Bypass cache lookup and store when output guardrails, X-Tomato-Chaos, or PII redaction fired.
+    effective_cache_bypass = (
+        cache_bypass
+        or guardrail_active
+        or bool(chaos_fail_providers)
+        or bool(input_redacted_counts)
+    )
     cache_status = "BYPASS" if effective_cache_bypass else "MISS"
     cache_eligible = is_cache_eligible(
         payload=payload,
@@ -903,6 +930,7 @@ async def chat_completions(request: Request):
                                     cost_inr=cost_inr,
                                     error_code="moderation_unavailable",
                                     raw_prompt=raw_prompt_text,
+                                    extra_redacted_counts=input_redacted_counts or None,
                                 )
                                 return _with_headers(
                                     openai_error(
@@ -951,7 +979,11 @@ async def chat_completions(request: Request):
                                     error_code="output_policy_violation",
                                     raw_prompt=raw_prompt_text,
                                     raw_response="[BLOCKED_BY_OUTPUT_GUARDRAIL]",
-                                    extra_redacted_counts=verdict.redacted_counts,
+                                    extra_redacted_counts=merge_redaction_counts(
+                                        input_redacted_counts,
+                                        verdict.redacted_counts or {},
+                                    )
+                                    or None,
                                 )
                                 return _with_headers(
                                     openai_error(
@@ -1013,7 +1045,11 @@ async def chat_completions(request: Request):
                         cost_inr=cost_inr,
                         raw_prompt=raw_prompt_text,
                         raw_response=extract_response_text(response_body),
-                        extra_redacted_counts=extra_redacted_counts,
+                        extra_redacted_counts=merge_redaction_counts(
+                            input_redacted_counts,
+                            extra_redacted_counts or {},
+                        )
+                        or None,
                     )
                     resp_headers = {
                         **_tomato_headers(
@@ -1060,6 +1096,7 @@ async def chat_completions(request: Request):
                         latency_ms=int((time.monotonic() - req_start) * 1000),
                         error_code=result.error_code,
                         raw_prompt=raw_prompt_text,
+                        extra_redacted_counts=input_redacted_counts or None,
                     )
                     resp_headers = _tomato_headers(trace_id, provider.name, fallback=False, attempts=attempts)
                     return _with_headers(
@@ -1169,6 +1206,7 @@ async def chat_completions(request: Request):
                         latency_ms=int((time.monotonic() - req_start) * 1000),
                         error_code=error_result.error_code if error_result else None,
                         raw_prompt=raw_prompt_text,
+                        extra_redacted_counts=input_redacted_counts or None,
                     )
                     resp_headers = _tomato_headers(trace_id, provider.name, fallback=False, attempts=attempts)
                     return _with_headers(
@@ -1478,6 +1516,7 @@ async def chat_completions(request: Request):
                             error_code=stream_state["error_code"],
                             raw_prompt=raw_prompt_text,
                             raw_response=stream_preview,
+                            extra_redacted_counts=input_redacted_counts or None,
                         )
 
             stream_headers = {
@@ -1544,6 +1583,7 @@ async def chat_completions(request: Request):
         latency_ms=int((time.monotonic() - req_start) * 1000),
         error_code=final_code,
         raw_prompt=raw_prompt_text,
+        extra_redacted_counts=input_redacted_counts or None,
     )
 
     resp_headers = _tomato_headers(

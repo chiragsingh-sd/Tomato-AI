@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+from decimal import Decimal
 import json
 import logging
 import time
@@ -87,9 +88,10 @@ async def health(request: Request) -> dict[str, str]:
     return {"status": "ok", "service": "control-plane"}
 
 
-@app.post("/api/eval/team", status_code=status.HTTP_201_CREATED)
+@app.post("/api/eval/team", status_code=status.HTTP_200_OK)
 async def create_eval_team(request: Request) -> JSONResponse:
     _require_eval_hooks(request)
+    settings = request.app.state.settings
 
     raw_body = await request.body()
     if raw_body.strip():
@@ -100,13 +102,57 @@ async def create_eval_team(request: Request) -> JSONResponse:
     else:
         payload = EvalTeamRequest()
 
+    effective_rpm = payload.rpm if payload.rpm is not None else settings.eval_team_default_rpm
+    effective_budget_inr = (
+        payload.budget_inr if payload.budget_inr is not None else settings.eval_team_default_budget_inr
+    )
+    cap_errors = []
+    if effective_rpm > settings.eval_team_max_rpm:
+        cap_errors.append(
+            {
+                "loc": ["body", "rpm"],
+                "msg": f"Input should be less than or equal to {settings.eval_team_max_rpm}",
+                "type": "less_than_equal",
+            }
+        )
+    if effective_budget_inr > settings.eval_team_max_budget_inr:
+        cap_errors.append(
+            {
+                "loc": ["body", "budget_inr"],
+                "msg": f"Input should be less than or equal to {settings.eval_team_max_budget_inr}",
+                "type": "less_than_equal",
+            }
+        )
+    if cap_errors:
+        return JSONResponse(status_code=422, content={"detail": cap_errors})
+
     raw_key, key_prefix, key_hash = generate_api_key()
     blocked_topics = payload.blocked_topics if payload.blocked_topics is not None else []
     blocked_output_topics = (
         payload.blocked_output_topics if payload.blocked_output_topics is not None else []
     )
 
+    daily_cap = Decimal(str(settings.eval_daily_budget_cap_inr))
     async with request.app.state.db_pool.acquire() as conn:
+        daily_spend = await conn.fetchval(
+            """
+            SELECT COALESCE(SUM(ul.cost_inr), 0)
+            FROM usage_ledger ul
+            JOIN teams t ON t.id = ul.team_id
+            WHERE t.is_eval = true
+              AND ul.created_at >= date_trunc('day', NOW())
+            """
+        )
+        if Decimal(str(daily_spend or 0)) >= daily_cap:
+            return JSONResponse(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                headers={"X-Should-Retry": "false"},
+                content={
+                    "detail": "Global daily eval budget cap exceeded.",
+                    "code": "eval_daily_cap_exceeded",
+                },
+            )
+
         if payload.routing_policy is not None:
             exists = await conn.fetchval(
                 "SELECT 1 FROM routing_policies WHERE name = $1",
@@ -128,13 +174,14 @@ async def create_eval_team(request: Request) -> JSONResponse:
                     routing_policy,
                     output_guardrail_mode,
                     blocked_output_topics,
-                    redact_output_secrets
+                    redact_output_secrets,
+                    is_eval
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, true)
                 RETURNING id
                 """,
-                payload.rpm,
-                payload.budget_inr,
+                effective_rpm,
+                effective_budget_inr,
                 blocked_topics,
                 payload.routing_policy,
                 payload.output_guardrail_mode,
@@ -154,7 +201,7 @@ async def create_eval_team(request: Request) -> JSONResponse:
     # Never log raw API keys or key prefixes.
     logger.info("eval.team.created team_id=%s", team_id)
     return JSONResponse(
-        status_code=status.HTTP_201_CREATED,
+        status_code=status.HTTP_200_OK,
         content={"api_key": raw_key, "team_id": team_id},
     )
 

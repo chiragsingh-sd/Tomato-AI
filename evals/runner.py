@@ -719,7 +719,7 @@ def run_eval(
                     json=case.get("team") or {},
                     timeout=10.0,
                 )
-                if team_resp.status_code != 201:
+                if team_resp.status_code != 200:
                     case_results.append(
                         EvalCaseResult(
                             case_id=cid,
