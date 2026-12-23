@@ -17,8 +17,10 @@ from decimal import Decimal, InvalidOperation
 import json
 import logging
 import os
+from pathlib import Path
 import signal
 import socket
+import time
 from typing import Any
 
 import asyncpg
@@ -28,6 +30,12 @@ from redis.exceptions import RedisError, ResponseError
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logger = logging.getLogger("trace_worker")
+
+_HEARTBEAT_PATH = Path("/tmp/trace_worker_heartbeat")
+
+
+def _touch_heartbeat() -> None:
+    _HEARTBEAT_PATH.write_text(f"{time.time():.3f}", encoding="utf-8")
 
 
 class WorkerSettings(BaseSettings):
@@ -361,6 +369,7 @@ async def run_worker() -> None:
     redis = Redis.from_url(settings.redis_url, decode_responses=True)
     try:
         await ensure_consumer_group(redis, settings.traces_stream_key, settings.traces_consumer_group)
+        _touch_heartbeat()
         logger.info(
             "trace_worker started stream=%s group=%s consumer=%s",
             settings.traces_stream_key,
@@ -399,6 +408,7 @@ async def run_worker() -> None:
                         batch_size=settings.traces_batch_size,
                         max_deliveries=settings.traces_max_deliveries,
                     )
+                    _touch_heartbeat()
                 except RedisError:
                     logger.warning("trace_worker.reclaim_failed", exc_info=True)
 
@@ -423,6 +433,7 @@ async def run_worker() -> None:
                 continue
 
             if not resp:
+                _touch_heartbeat()
                 continue
 
             for _stream, entries in resp:
@@ -438,6 +449,7 @@ async def run_worker() -> None:
                         fields,
                         max_deliveries=settings.traces_max_deliveries,
                     )
+            _touch_heartbeat()
     finally:
         await redis.aclose()
         await db_pool.close()

@@ -238,6 +238,7 @@ def evaluate_assertions(
     status_code: int,
     headers: dict[str, str],
     json_body: dict[str, Any] | None,
+    raw_body_text: str | None = None,
     sse_events: list[dict[str, Any]] | None = None,
     sse_saw_done: bool = False,
     trace: dict[str, Any] | None = None,
@@ -284,11 +285,46 @@ def evaluate_assertions(
         if isinstance(actual, bool) or not isinstance(actual, (int, float)) or actual <= 0:
             failures.append(f"JSON '{path}': expected positive number, got {actual!r}.")
 
-    stream_only_keys = ("stream_done", "stream_has_text", "stream_usage_chunks")
+    for path, expected_sub in (expect.get("json_contains") or {}).items():
+        actual = _get_dotted(json_body, path)
+        actual_str = actual if isinstance(actual, str) else ""
+        needles = expected_sub if isinstance(expected_sub, list) else [expected_sub]
+        for needle in needles:
+            if str(needle) not in actual_str:
+                failures.append(f"JSON '{path}': expected substring '{needle}' in response field.")
+
+    for path, forbidden_sub in (expect.get("json_not_contains") or {}).items():
+        actual = _get_dotted(json_body, path)
+        actual_str = actual if isinstance(actual, str) else ""
+        needles = forbidden_sub if isinstance(forbidden_sub, list) else [forbidden_sub]
+        for needle in needles:
+            if str(needle) in actual_str:
+                failures.append(f"JSON '{path}': forbidden substring present in response field.")
+
+    if expect.get("raw_body_not_contains"):
+        body_str = raw_body_text if raw_body_text is not None else (json.dumps(json_body) if json_body is not None else "")
+        for needle in expect["raw_body_not_contains"]:
+            if str(needle) in body_str:
+                failures.append("Raw HTTP response body leaked a forbidden substring.")
+
+    stream_only_keys = ("stream_done", "stream_has_text", "stream_usage_chunks", "stream_error_code")
     if sse_events is not None:
         sm = extract_stream_metrics(sse_events)
-        if expect.get("stream_done") is True and not sse_saw_done:
-            failures.append("SSE stream did not end with 'data: [DONE]'.")
+        if "stream_done" in expect:
+            if expect["stream_done"] is True and not sse_saw_done:
+                failures.append("SSE stream did not end with 'data: [DONE]'.")
+            elif expect["stream_done"] is False and sse_saw_done:
+                failures.append("SSE stream unexpectedly ended with 'data: [DONE]'.")
+        if "stream_error_code" in expect:
+            found_codes = [
+                ev["error"].get("code")
+                for ev in sse_events
+                if isinstance(ev.get("error"), dict) and ev["error"].get("code") is not None
+            ]
+            if expect["stream_error_code"] not in found_codes:
+                failures.append(
+                    f"SSE stream error.code: expected '{expect['stream_error_code']}', got {found_codes!r}."
+                )
         if expect.get("stream_has_text") is True and not sm["text"]:
             failures.append("SSE stream contained no content text deltas.")
         if "stream_usage_chunks" in expect and sm["usage_chunk_count"] != int(expect["stream_usage_chunks"]):
@@ -385,6 +421,11 @@ def evaluate_assertions(
                 for needle in expect["trace_not_contains"]:
                     if needle in p_prev or needle in r_prev:
                         failures.append("trace preview leaked a forbidden/PII string.")
+            if expect.get("trace_response_not_contains"):
+                r_prev = str(trace.get("response_preview") or "")
+                for needle in expect["trace_response_not_contains"]:
+                    if needle in r_prev:
+                        failures.append("trace response_preview leaked a forbidden/PII string.")
             for cat, min_n in (expect.get("trace_redacted_counts_min") or {}).items():
                 rc = trace.get("redacted_counts") if isinstance(trace.get("redacted_counts"), dict) else {}
                 actual_n = int(rc.get(cat, 0))
@@ -721,6 +762,7 @@ def run_eval(
 
                 t0 = time.monotonic()
                 json_body: dict[str, Any] | None = None
+                raw_body_text: str = ""
                 sse_events: list[dict[str, Any]] | None = None
                 sse_saw_done = False
                 if is_stream:
@@ -728,11 +770,12 @@ def run_eval(
                         raw_bytes = resp.read()
                         status_code = resp.status_code
                         resp_headers = dict(resp.headers)
+                    raw_body_text = raw_bytes.decode("utf-8", errors="replace")
                     if "text/event-stream" in resp_headers.get("content-type", "").lower():
                         sse_events, sse_saw_done = parse_sse_events(raw_bytes)
                     else:
                         try:
-                            parsed = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+                            parsed = json.loads(raw_body_text)
                             json_body = parsed if isinstance(parsed, dict) else None
                         except ValueError:
                             json_body = None
@@ -740,6 +783,7 @@ def run_eval(
                     resp = client.request(method, url, headers=req_headers, json=req_json, timeout=30.0)
                     status_code = resp.status_code
                     resp_headers = dict(resp.headers)
+                    raw_body_text = resp.text
                     try:
                         parsed = resp.json()
                         json_body = parsed if isinstance(parsed, dict) else None
@@ -768,6 +812,7 @@ def run_eval(
                     status_code=status_code,
                     headers=resp_headers,
                     json_body=json_body,
+                    raw_body_text=raw_body_text,
                     sse_events=sse_events,
                     sse_saw_done=sse_saw_done,
                     trace=trace_obj,

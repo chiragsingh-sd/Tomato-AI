@@ -20,6 +20,12 @@ services:
         condition: service_healthy
       control-plane:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:2019/config/"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
 
   gateway:
     build:
@@ -118,6 +124,12 @@ services:
         condition: service_healthy
       control-plane:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, time; assert (time.time() - os.path.getmtime('/tmp/trace_worker_heartbeat')) < 30"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
 
   mock-a:
     profiles: ["mock"]
