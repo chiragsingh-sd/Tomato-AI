@@ -2,6 +2,7 @@ from contextlib import asynccontextmanager
 import json
 import logging
 import time
+from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.responses import JSONResponse
@@ -23,6 +24,9 @@ class EvalTeamRequest(BaseModel):
     budget_inr: float | None = Field(default=None, ge=0, le=9_999_999_999.99, allow_inf_nan=False)
     blocked_topics: list[str] | None = None
     routing_policy: str | None = None
+    output_guardrail_mode: Literal["off", "block", "redact"] = "off"
+    blocked_output_topics: list[str] | None = None
+    redact_output_secrets: bool = False
 
 
 class PolicyCandidate(BaseModel):
@@ -98,6 +102,9 @@ async def create_eval_team(request: Request) -> JSONResponse:
 
     raw_key, key_prefix, key_hash = generate_api_key()
     blocked_topics = payload.blocked_topics if payload.blocked_topics is not None else []
+    blocked_output_topics = (
+        payload.blocked_output_topics if payload.blocked_output_topics is not None else []
+    )
 
     async with request.app.state.db_pool.acquire() as conn:
         if payload.routing_policy is not None:
@@ -114,14 +121,25 @@ async def create_eval_team(request: Request) -> JSONResponse:
         async with conn.transaction():
             team_id = await conn.fetchval(
                 """
-                INSERT INTO teams (rpm, budget_inr, blocked_topics, routing_policy)
-                VALUES ($1, $2, $3, $4)
+                INSERT INTO teams (
+                    rpm,
+                    budget_inr,
+                    blocked_topics,
+                    routing_policy,
+                    output_guardrail_mode,
+                    blocked_output_topics,
+                    redact_output_secrets
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7)
                 RETURNING id
                 """,
                 payload.rpm,
                 payload.budget_inr,
                 blocked_topics,
                 payload.routing_policy,
+                payload.output_guardrail_mode,
+                blocked_output_topics,
+                payload.redact_output_secrets,
             )
             await conn.execute(
                 """

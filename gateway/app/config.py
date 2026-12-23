@@ -31,6 +31,7 @@ class Settings(BaseSettings):
     traces_stream_maxlen: int = 10000
     traces_include_previews: bool = True
     traces_preview_max_chars: int = 240
+    output_guardrail_fail_mode: str = "open"
     allow_mock_headers: bool = False
 
     @property

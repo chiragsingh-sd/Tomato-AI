@@ -56,6 +56,7 @@ class TraceEmitter:
         error_code: str | None = None,
         raw_prompt: str | None = None,
         raw_response: str | None = None,
+        extra_redacted_counts: dict[str, int] | None = None,
     ) -> None:
         if not self._enabled:
             return
@@ -71,7 +72,11 @@ class TraceEmitter:
                 include_previews=self._include_previews,
                 max_chars=self._preview_max_chars,
             )
-            redacted_counts = merge_redaction_counts(p_counts, r_counts)
+            redacted_counts = merge_redaction_counts(
+                p_counts,
+                r_counts,
+                extra_redacted_counts or {},
+            )
 
             event: dict[str, Any] = {
                 "trace_id": trace_id,

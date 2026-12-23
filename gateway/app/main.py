@@ -35,6 +35,12 @@ from app.limits import (
     quantize_usd,
     usd_to_inr,
 )
+from app.moderation import (
+    HeuristicModerationProvider,
+    parse_fail_mode,
+    rolling_window_tail_size,
+    safe_check_non_stream,
+)
 from app.resilience import (
     CircuitBreakerStore,
     classify_status,
@@ -61,6 +67,9 @@ class TeamContext:
     budget_inr: Decimal | None
     spent_inr: Decimal
     blocked_topics: list[str]
+    output_guardrail_mode: str = "off"
+    blocked_output_topics: list[str] = None  # type: ignore[assignment]
+    redact_output_secrets: bool = False
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 # Prevent httpx/httpcore from ever logging headers or URLs at debug level.
@@ -83,6 +92,7 @@ def _tomato_headers(
     fallback: bool = False,
     attempts: list[str] | None = None,
     cache_status: str = "MISS",
+    guardrail_status: str | None = None,
 ) -> dict[str, str]:
     headers = {"X-Tomato-Trace-Id": trace_id}
     if provider_name is not None:
@@ -91,6 +101,8 @@ def _tomato_headers(
         headers["X-Tomato-Fallback"] = "true" if fallback else "false"
     if attempts is not None:
         headers["X-Tomato-Attempts"] = ",".join(attempts)
+    if guardrail_status is not None:
+        headers["X-Tomato-Guardrail"] = guardrail_status
     return headers
 
 
@@ -143,6 +155,39 @@ def _extract_sse_delta_text(sse_bytes: bytes) -> str:
     return ""
 
 
+def _extract_sse_delta_tool_args(sse_bytes: bytes) -> str:
+    if not sse_bytes.startswith(b"data: "):
+        return ""
+    raw = sse_bytes[6:].strip()
+    if raw == b"[DONE]":
+        return ""
+    try:
+        obj = json.loads(raw)
+    except ValueError:
+        return ""
+    if not isinstance(obj, dict):
+        return ""
+    choices = obj.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return ""
+    first = choices[0]
+    if not isinstance(first, dict):
+        return ""
+    delta = first.get("delta")
+    if not isinstance(delta, dict):
+        return ""
+    tcs = delta.get("tool_calls")
+    if not isinstance(tcs, list):
+        return ""
+    parts: list[str] = []
+    for tc in tcs:
+        if isinstance(tc, dict) and isinstance(tc.get("function"), dict):
+            args = tc["function"].get("arguments")
+            if isinstance(args, str) and args:
+                parts.append(args)
+    return "".join(parts)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = get_settings()
@@ -155,6 +200,8 @@ async def lifespan(app: FastAPI):
 
     app.state.settings = settings
     app.state.usd_to_inr_rate = parse_usd_to_inr_rate(settings.usd_to_inr_rate)
+    app.state.output_guardrail_fail_mode = parse_fail_mode(settings.output_guardrail_fail_mode)
+    app.state.moderation = HeuristicModerationProvider()
     app.state.providers = providers
     app.state.db_pool = await create_pool(settings.database_url)
     app.state.cache = ResponseCache(
@@ -262,7 +309,8 @@ async def _authenticate(request: Request) -> tuple[TeamContext | None, JSONRespo
     async with request.app.state.db_pool.acquire() as conn:
         row = await conn.fetchrow(
             """
-            SELECT ak.team_id, t.routing_policy, t.rpm, t.budget_inr, t.spent_inr, t.blocked_topics
+            SELECT ak.team_id, t.routing_policy, t.rpm, t.budget_inr, t.spent_inr, t.blocked_topics,
+                   t.output_guardrail_mode, t.blocked_output_topics, t.redact_output_secrets
             FROM api_keys ak
             JOIN teams t ON t.id = ak.team_id
             WHERE ak.key_hash = $1 AND ak.revoked_at IS NULL
@@ -288,6 +336,9 @@ async def _authenticate(request: Request) -> tuple[TeamContext | None, JSONRespo
             budget_inr=Decimal(str(row["budget_inr"])) if row["budget_inr"] is not None else None,
             spent_inr=Decimal(str(row["spent_inr"])) if row["spent_inr"] is not None else Decimal("0"),
             blocked_topics=list(row["blocked_topics"] or []),
+            output_guardrail_mode=str(row["output_guardrail_mode"] or "off"),
+            blocked_output_topics=list(row["blocked_output_topics"] or []),
+            redact_output_secrets=bool(row["redact_output_secrets"]),
         ),
         None,
     )
@@ -507,6 +558,19 @@ async def chat_completions(request: Request):
             _tomato_headers(trace_id),
         )
 
+    guardrail_mode = team.output_guardrail_mode
+    guardrail_active = guardrail_mode != "off"
+    if raw_stream and guardrail_mode == "redact":
+        return _with_headers(
+            openai_error(
+                status_code=422,
+                message="Streaming responses are not supported when output_guardrail_mode is 'redact'.",
+                error_type="invalid_request_error",
+                code="output_guardrail_stream_unsupported",
+            ),
+            _tomato_headers(trace_id, guardrail_status="BLOCKED"),
+        )
+
     raw_prompt_text = extract_prompt_text(payload.get("messages"))
     req_model_for_trace = raw_model if raw_model else "auto"
 
@@ -631,7 +695,9 @@ async def chat_completions(request: Request):
 
     passthrough_headers = filter_passthrough_headers(request.headers, settings.allow_mock_headers)
 
-    cache_status = "BYPASS" if cache_bypass else "MISS"
+    # When output guardrails are active, bypass both cache lookup and store.
+    effective_cache_bypass = cache_bypass or guardrail_active
+    cache_status = "BYPASS" if effective_cache_bypass else "MISS"
     cache_eligible = is_cache_eligible(
         payload=payload,
         is_stream=is_stream,
@@ -643,7 +709,7 @@ async def chat_completions(request: Request):
     cache_key = compute_cache_key(team_id, scope_hash, payload.get("messages"))
 
     # Cache check runs strictly AFTER RPM -> blocked_topics -> budget.
-    if settings.cache_enabled and not cache_bypass and cache_eligible:
+    if settings.cache_enabled and not effective_cache_bypass and cache_eligible:
         hit = await cache.lookup(team_id, scope_hash, cache_key, payload.get("messages"))
         if hit is not None:
             logger.info(
@@ -677,6 +743,7 @@ async def chat_completions(request: Request):
                     fallback=False,
                     attempts=["cache"],
                     cache_status=hit.status,
+                    guardrail_status="OFF",
                 ),
             )
 
@@ -750,6 +817,9 @@ async def chat_completions(request: Request):
                     prompt_tokens = 0
                     billable_output_tokens = 0
                     cost_inr = Decimal("0")
+                    response_body = result.body
+                    guardrail_hdr = "OFF"
+                    extra_redacted_counts: dict[str, int] | None = None
                     if isinstance(result.body, dict):
                         usage_dict = result.body.get("usage")
                         prompt_tokens, billable_output_tokens, cost_inr = await _record_usage_ledger(
@@ -761,7 +831,118 @@ async def chat_completions(request: Request):
                             resolved_model,
                             usage_dict,
                         )
-                        if settings.cache_enabled and not cache_bypass and cache_eligible and not used_fallback:
+                        if guardrail_active:
+                            verdict = await safe_check_non_stream(
+                                request.app.state.moderation,
+                                result.body,
+                                mode=guardrail_mode,
+                                blocked_output_topics=team.blocked_output_topics,
+                                redact_output_secrets=team.redact_output_secrets,
+                                fail_mode=request.app.state.output_guardrail_fail_mode,
+                                trace_id=trace_id,
+                                team_id=team_id,
+                            )
+                            guardrail_hdr = verdict.header_value
+                            if verdict.action == "error_closed":
+                                _log_attempt(
+                                    trace_id,
+                                    team_id,
+                                    provider.name,
+                                    resolved_model,
+                                    attempt_num,
+                                    503,
+                                    "moderation_error",
+                                    latency_ms,
+                                    cb_state,
+                                )
+                                await tracer.emit_trace(
+                                    trace_id=trace_id,
+                                    team_id=team_id,
+                                    status_code=503,
+                                    outcome="moderation_error",
+                                    requested_model=requested_model,
+                                    provider=provider.name,
+                                    model_id=resolved_model,
+                                    cache_status=cache_status,
+                                    fallback_used=used_fallback,
+                                    attempts=",".join(attempts),
+                                    is_stream=False,
+                                    latency_ms=int((time.monotonic() - req_start) * 1000),
+                                    prompt_tokens=prompt_tokens,
+                                    billable_output_tokens=billable_output_tokens,
+                                    cost_inr=cost_inr,
+                                    error_code="moderation_unavailable",
+                                    raw_prompt=raw_prompt_text,
+                                )
+                                return _with_headers(
+                                    openai_error(
+                                        status_code=503,
+                                        message="Output moderation service unavailable.",
+                                        error_type="server_error",
+                                        code="moderation_unavailable",
+                                    ),
+                                    _tomato_headers(
+                                        trace_id,
+                                        provider.name,
+                                        fallback=used_fallback,
+                                        attempts=attempts,
+                                        cache_status=cache_status,
+                                        guardrail_status="BLOCKED",
+                                    ),
+                                )
+                            if verdict.action == "block":
+                                _log_attempt(
+                                    trace_id,
+                                    team_id,
+                                    provider.name,
+                                    resolved_model,
+                                    attempt_num,
+                                    422,
+                                    "output_blocked",
+                                    latency_ms,
+                                    cb_state,
+                                )
+                                await tracer.emit_trace(
+                                    trace_id=trace_id,
+                                    team_id=team_id,
+                                    status_code=422,
+                                    outcome="output_blocked",
+                                    requested_model=requested_model,
+                                    provider=provider.name,
+                                    model_id=resolved_model,
+                                    cache_status=cache_status,
+                                    fallback_used=used_fallback,
+                                    attempts=",".join(attempts),
+                                    is_stream=False,
+                                    latency_ms=int((time.monotonic() - req_start) * 1000),
+                                    prompt_tokens=prompt_tokens,
+                                    billable_output_tokens=billable_output_tokens,
+                                    cost_inr=cost_inr,
+                                    error_code="output_policy_violation",
+                                    raw_prompt=raw_prompt_text,
+                                    raw_response="[BLOCKED_BY_OUTPUT_GUARDRAIL]",
+                                    extra_redacted_counts=verdict.redacted_counts,
+                                )
+                                return _with_headers(
+                                    openai_error(
+                                        status_code=422,
+                                        message="Response blocked by team output policy.",
+                                        error_type="invalid_request_error",
+                                        code="output_policy_violation",
+                                    ),
+                                    _tomato_headers(
+                                        trace_id,
+                                        provider.name,
+                                        fallback=used_fallback,
+                                        attempts=attempts,
+                                        cache_status=cache_status,
+                                        guardrail_status="BLOCKED",
+                                    ),
+                                )
+                            if verdict.action == "redact" and verdict.redacted_body is not None:
+                                response_body = verdict.redacted_body
+                                extra_redacted_counts = verdict.redacted_counts
+                        elif settings.cache_enabled and not effective_cache_bypass and cache_eligible and not used_fallback:
                             await cache.store(
                                 team_id=team_id,
                                 scope_hash=scope_hash,
@@ -801,7 +982,8 @@ async def chat_completions(request: Request):
                         billable_output_tokens=billable_output_tokens,
                         cost_inr=cost_inr,
                         raw_prompt=raw_prompt_text,
-                        raw_response=extract_response_text(result.body),
+                        raw_response=extract_response_text(response_body),
+                        extra_redacted_counts=extra_redacted_counts,
                     )
                     resp_headers = {
                         **_tomato_headers(
@@ -810,10 +992,11 @@ async def chat_completions(request: Request):
                             fallback=used_fallback,
                             attempts=attempts,
                             cache_status=cache_status,
+                            guardrail_status=guardrail_hdr,
                         ),
                         **result.headers,
                     }
-                    return _with_headers(JSONResponse(status_code=result.status_code, content=result.body), resp_headers)
+                    return _with_headers(JSONResponse(status_code=result.status_code, content=response_body), resp_headers)
 
                 if status_kind == "client_error":
                     # Non-retryable client error: never retry, never fall back, never trip CB.
@@ -1099,7 +1282,55 @@ async def chat_completions(request: Request):
                 "error_code": None,
                 "preview_parts": [],
                 "preview_len": 0,
+                "blocked": False,
+                "content_tail": "",
+                "tool_tail": "",
             }
+            stream_tail_size = (
+                rolling_window_tail_size(team.blocked_output_topics) if guardrail_active else 0
+            )
+            _output_block_sse = (
+                b'data: {"error":{"message":"Response blocked by team output policy.",'
+                b'"type":"invalid_request_error","param":null,"code":"output_policy_violation"}}\n\n'
+            )
+
+            async def _check_stream_guardrail(chunk_bytes: bytes) -> bool:
+                if not guardrail_active:
+                    return False
+                delta_c = _extract_sse_delta_text(chunk_bytes)
+                delta_t = _extract_sse_delta_tool_args(chunk_bytes)
+                if not delta_c and not delta_t:
+                    return False
+                try:
+                    if delta_c:
+                        win_c = stream_state["content_tail"] + delta_c
+                        if await request.app.state.moderation.check_stream_window(
+                            win_c,
+                            blocked_output_topics=team.blocked_output_topics,
+                            redact_output_secrets=team.redact_output_secrets,
+                        ):
+                            return True
+                        stream_state["content_tail"] = win_c[-stream_tail_size:]
+                    if delta_t:
+                        win_t = stream_state["tool_tail"] + delta_t
+                        if await request.app.state.moderation.check_stream_window(
+                            win_t,
+                            blocked_output_topics=team.blocked_output_topics,
+                            redact_output_secrets=team.redact_output_secrets,
+                        ):
+                            return True
+                        stream_state["tool_tail"] = win_t[-stream_tail_size:]
+                except Exception as exc:
+                    logger.warning(
+                        "moderation.stream_error trace_id=%s team_id=%s fail_mode=%s error_type=%s",
+                        trace_id,
+                        team_id,
+                        request.app.state.output_guardrail_fail_mode,
+                        exc.__class__.__name__,
+                    )
+                    if request.app.state.output_guardrail_fail_mode == "closed":
+                        return True
+                return False
 
             def _append_stream_preview(chunk_bytes: bytes) -> None:
                 if not settings.traces_enabled or not settings.traces_include_previews:
@@ -1121,6 +1352,12 @@ async def chat_completions(request: Request):
                 prov_name: str = provider.name,
             ):
                 try:
+                    if await _check_stream_guardrail(initial_chunk):
+                        stream_state["outcome"] = "output_blocked"
+                        stream_state["error_code"] = "output_policy_violation"
+                        stream_state["blocked"] = True
+                        yield _output_block_sse
+                        return
                     _append_stream_preview(initial_chunk)
                     yield initial_chunk
                     async for chunk in iterator:
@@ -1139,6 +1376,12 @@ async def chat_completions(request: Request):
                             stream_state["error_code"] = err_code
                             await cb.record_failure(prov_name, is_probe=False)
                             yield chunk
+                            break
+                        if await _check_stream_guardrail(chunk):
+                            stream_state["outcome"] = "output_blocked"
+                            stream_state["error_code"] = "output_policy_violation"
+                            stream_state["blocked"] = True
+                            yield _output_block_sse
                             break
                         _append_stream_preview(chunk)
                         yield chunk
@@ -1180,7 +1423,9 @@ async def chat_completions(request: Request):
                             sink.get("usage"),
                         )
                         stream_preview = (
-                            "".join(stream_state["preview_parts"])
+                            "[BLOCKED_BY_OUTPUT_GUARDRAIL]"
+                            if stream_state["blocked"]
+                            else "".join(stream_state["preview_parts"])
                             if stream_state["preview_parts"]
                             else None
                         )
@@ -1212,6 +1457,7 @@ async def chat_completions(request: Request):
                     fallback=used_fallback,
                     attempts=attempts,
                     cache_status=cache_status,
+                    guardrail_status="STREAM_ACTIVE" if guardrail_active else "OFF",
                 ),
                 "Cache-Control": "no-cache",
                 "X-Accel-Buffering": "no",
