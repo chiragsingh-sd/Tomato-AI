@@ -323,18 +323,19 @@ def test_preflight_rejections_emit_traces_and_unredacted_matching_still_works():
     assert "alice@example.com" not in (t400["prompt_preview"] or "")
     assert "[REDACTED_EMAIL]" in (t400["prompt_preview"] or "")
 
-    # budget_exceeded (402)
+    # budget_exceeded (429 with x-should-retry: false)
     _tid3, key3 = _create_team({"budget_inr": 0})
-    r402 = httpx.post(
+    r429b = httpx.post(
         f"{BASE_URL}/v1/chat/completions",
         headers={"Authorization": f"Bearer {key3}"},
         json={"model": "auto", "messages": [{"role": "user", "content": "budget zero prompt"}]},
         timeout=10.0,
     )
-    assert r402.status_code == 402
-    t402 = _wait_for_trace(r402.headers["x-tomato-trace-id"])
-    assert t402["status_code"] == 402 and t402["outcome"] == "budget_exceeded"
-    assert Decimal(t402["cost_inr"]) == Decimal("0")
+    assert r429b.status_code == 429
+    assert r429b.headers.get("x-should-retry") == "false"
+    t429b = _wait_for_trace(r429b.headers["x-tomato-trace-id"])
+    assert t429b["status_code"] == 429 and t429b["outcome"] == "budget_exceeded"
+    assert Decimal(t429b["cost_inr"]) == Decimal("0")
 
 
 def test_zero_pii_in_request_traces_and_redis_xrange():

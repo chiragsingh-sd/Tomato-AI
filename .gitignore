@@ -16,6 +16,10 @@ venv/
 # Generated eval reports
 evals/reports/
 
+# Local brief and planning docs (not committed)
+BRIEF.local.md
+PLAN.local.md
+
 # OS / Editor
 .DS_Store
 Thumbs.db

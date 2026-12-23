@@ -52,6 +52,7 @@ from app.routing import (
     default_chain,
     filter_passthrough_headers,
     parse_allow_fallback,
+    parse_chaos_fail_providers,
 )
 from app.tracing import TraceEmitter
 from shared.keys import hash_api_key
@@ -531,6 +532,14 @@ async def chat_completions(request: Request):
         )
 
     try:
+        chaos_fail_providers = parse_chaos_fail_providers(request.headers.get("x-tomato-chaos"))
+    except ValueError as exc:
+        return _with_headers(
+            openai_error(400, str(exc), error_type="invalid_request_error", param="X-Tomato-Chaos"),
+            _tomato_headers(trace_id),
+        )
+
+    try:
         payload = await request.json()
     except (json.JSONDecodeError, ValueError):
         return _with_headers(
@@ -632,7 +641,7 @@ async def chat_completions(request: Request):
         await tracer.emit_trace(
             trace_id=trace_id,
             team_id=team_id,
-            status_code=402,
+            status_code=429,
             outcome="budget_exceeded",
             requested_model=req_model_for_trace,
             is_stream=raw_stream,
@@ -640,14 +649,16 @@ async def chat_completions(request: Request):
             error_code="budget_exceeded",
             raw_prompt=raw_prompt_text,
         )
+        hdrs = _tomato_headers(trace_id)
+        hdrs["X-Should-Retry"] = "false"
         return _with_headers(
             openai_error(
-                status_code=402,
+                status_code=429,
                 message="Team budget exceeded.",
                 error_type="insufficient_quota",
                 code="budget_exceeded",
             ),
-            _tomato_headers(trace_id),
+            hdrs,
         )
 
     # Resolve routing policy directly from Postgres (no stale caching) and release immediately.
@@ -695,8 +706,8 @@ async def chat_completions(request: Request):
 
     passthrough_headers = filter_passthrough_headers(request.headers, settings.allow_mock_headers)
 
-    # When output guardrails are active, bypass both cache lookup and store.
-    effective_cache_bypass = cache_bypass or guardrail_active
+    # When output guardrails or X-Tomato-Chaos are active, bypass both cache lookup and store.
+    effective_cache_bypass = cache_bypass or guardrail_active or bool(chaos_fail_providers)
     cache_status = "BYPASS" if effective_cache_bypass else "MISS"
     cache_eligible = is_cache_eligible(
         payload=payload,
@@ -760,6 +771,25 @@ async def chat_completions(request: Request):
         provider = candidate.provider
         resolved_model = candidate.model
         adapter: ProviderAdapter = request.app.state.adapters[provider.name]
+
+        if provider.name in chaos_fail_providers:
+            # Per-request chaos hook: works on real providers, skips cache, never trips shared CB.
+            attempts.append(f"{provider.name}:chaos_fail")
+            attempted_statuses.append(503)
+            fallback_used = True
+            last_provider_name = provider.name
+            _log_attempt(
+                trace_id,
+                team_id,
+                provider.name,
+                resolved_model,
+                attempt_num,
+                "chaos",
+                "chaos_fail",
+                0,
+                "untouched",
+            )
+            continue
 
         remaining = deadline - time.monotonic()
         if remaining <= 0.1:

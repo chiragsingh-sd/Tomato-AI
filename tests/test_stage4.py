@@ -241,7 +241,8 @@ def test_budget_zero_returns_402_without_touching_upstream_or_cb():
         json={"model": "auto", "messages": [{"role": "user", "content": "zero budget"}]},
         timeout=10.0,
     )
-    assert resp.status_code == 402
+    assert resp.status_code == 429
+    assert resp.headers.get("x-should-retry") == "false"
     assert resp.json()["error"]["type"] == "insufficient_quota"
     assert resp.json()["error"]["code"] == "budget_exceeded"
     assert _get_mock_stats("mock-a")["requests_total"] == a_before
@@ -350,7 +351,8 @@ def test_budget_exceeded_blocks_next_request_with_402():
         json={"model": "auto", "messages": [{"role": "user", "content": "should block"}]},
         timeout=10.0,
     )
-    assert second.status_code == 402
+    assert second.status_code == 429
+    assert second.headers.get("x-should-retry") == "false"
     assert second.json()["error"]["code"] == "budget_exceeded"
     assert _get_mock_stats("mock-a")["requests_total"] == a_before
 

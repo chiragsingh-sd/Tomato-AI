@@ -48,6 +48,27 @@ def parse_allow_fallback(raw_header: str | None) -> bool:
     raise ValueError("X-Tomato-Allow-Fallback must be 'true' or 'false'.")
 
 
+def parse_chaos_fail_providers(raw_header: str | None) -> frozenset[str]:
+    """Parse X-Tomato-Chaos: fail-provider=<name> (works with real providers, single request only)."""
+    if raw_header is None or raw_header.strip() == "":
+        return frozenset()
+    names: set[str] = set()
+    for part in raw_header.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if "=" not in token:
+            raise ValueError("X-Tomato-Chaos must use format 'fail-provider=<name>'.")
+        directive, value = token.split("=", 1)
+        if directive.strip().lower() != "fail-provider":
+            raise ValueError("X-Tomato-Chaos supports only directive 'fail-provider=<name>'.")
+        name = value.strip()
+        if not name:
+            raise ValueError("X-Tomato-Chaos 'fail-provider=' requires a provider name.")
+        names.add(name)
+    return frozenset(names)
+
+
 def default_chain(
     providers: list[ProviderConfig],
     default_provider_name: str,
