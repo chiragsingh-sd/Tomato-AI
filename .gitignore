@@ -13,6 +13,9 @@ venv/
 .mypy_cache/
 .ruff_cache/
 
+# Generated eval reports
+evals/reports/
+
 # OS / Editor
 .DS_Store
 Thumbs.db

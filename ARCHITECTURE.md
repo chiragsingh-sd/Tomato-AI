@@ -1,6 +1,6 @@
-# Tomato AI Platform — Stage 5B Design
+# Tomato AI Platform — Stage 6A Design
 
-Describes the **current Stage 5B request, limits, cache, billing, async traces, and resilience flow**. Eval runner, LLM moderation, and UI are Stage 6+.
+Describes the **current Stage 6A request, limits, cache, billing, async traces, resilience, and automated eval runner flow**. Output guardrails/LLM moderation and UI are Stage 6B+.
 
 ## Request & Enforcement Flow
 
@@ -21,6 +21,10 @@ Describes the **current Stage 5B request, limits, cache, billing, async traces, 
    - Redact first, then truncate previews to `TRACES_PREVIEW_MAX_CHARS=240` (or `NULL` when `TRACES_INCLUDE_PREVIEWS=false`). Streaming buffers at most `2048` chars of text deltas.
    - Dedicated `trace-worker` creates the consumer group at `id='0'`, drains pending entries on startup, periodically reclaims idle entries via `XAUTOCLAIM`, caps deliveries at `5` via `XPENDING`, recreates groups on `NOGROUP`, safely `XACK`s poison pills, and inserts idempotently with `ON CONFLICT (trace_id) DO NOTHING`.
    - Previews and raw messages are **never** logged to container logs.
+6. **Automated Eval Runner (`evals/runner.py`, `evals/datasets/stage6a_core.jsonl`):**
+   - Standalone HTTP-only CLI talking strictly to Caddy (`python -m evals.runner`). Defaults to `--mode mock`; `--mode live` requires `--confirm-live`, skips `mock_only` cases, and strips `x-mock-*` headers.
+   - Creates one isolated team/key per case when eval hooks are enabled; resets circuit breakers once at startup (and after fallback cases) in mock mode without wiping `request_traces`/`response_cache` unless `--reset-state` is passed.
+   - Writes redacted JSON + Markdown reports to `evals/reports/` (gitignored), uses `Decimal` for cost accounting and nearest-rank `p50`/`p95` latency, computes `pass_rate = passed / executed`, and enforces threshold exit codes (`0` vs `1`).
 
 ## Key Environment Variables
 
