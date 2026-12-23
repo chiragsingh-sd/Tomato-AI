@@ -78,6 +78,7 @@ class TeamContext:
     output_guardrail_mode: str = "off"
     blocked_output_topics: list[str] = None  # type: ignore[assignment]
     redact_output_secrets: bool = False
+    is_eval: bool = False
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 # Prevent httpx/httpcore from ever logging headers or URLs at debug level.
@@ -318,7 +319,7 @@ async def _authenticate(request: Request) -> tuple[TeamContext | None, JSONRespo
         row = await conn.fetchrow(
             """
             SELECT ak.id AS key_id, ak.team_id, t.routing_policy, t.rpm, t.budget_inr, t.spent_inr, t.blocked_topics,
-                   t.output_guardrail_mode, t.blocked_output_topics, t.redact_output_secrets
+                   t.output_guardrail_mode, t.blocked_output_topics, t.redact_output_secrets, t.is_eval
             FROM api_keys ak
             JOIN teams t ON t.id = ak.team_id
             WHERE ak.key_hash = $1 AND ak.revoked_at IS NULL
@@ -348,9 +349,118 @@ async def _authenticate(request: Request) -> tuple[TeamContext | None, JSONRespo
             output_guardrail_mode=str(row["output_guardrail_mode"] or "off"),
             blocked_output_topics=list(row["blocked_output_topics"] or []),
             redact_output_secrets=bool(row["redact_output_secrets"]),
+            is_eval=bool(row["is_eval"]),
         ),
         None,
     )
+
+
+async def _is_eval_daily_cap_exceeded(db_pool, daily_cap_inr: Decimal) -> bool:
+    """Check global daily eval spend + active reservations against EVAL_DAILY_BUDGET_CAP_INR."""
+    async with db_pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            SELECT
+                COALESCE((
+                    SELECT SUM(ul.cost_inr)
+                    FROM usage_ledger ul
+                    JOIN teams t ON t.id = ul.team_id
+                    WHERE t.is_eval = true
+                      AND ul.created_at >= date_trunc('day', NOW())
+                ), 0) AS daily_spend,
+                COALESCE((
+                    SELECT SUM(reserved_inr)
+                    FROM teams
+                    WHERE is_eval = true
+                ), 0) AS daily_reserved
+            """
+        )
+    total = Decimal(str(row["daily_spend"] or 0)) + Decimal(str(row["daily_reserved"] or 0))
+    return total >= daily_cap_inr
+
+
+async def _estimate_reservation_inr(
+    db_pool,
+    usd_to_inr_rate: Decimal,
+    candidates: list[Candidate],
+    payload: dict[str, Any],
+    prompt_text: str,
+) -> Decimal:
+    """Estimate conservative upper-bound INR cost to reserve atomically before provider calls."""
+    if not candidates:
+        return Decimal("0")
+    pairs = [(c.provider.name, c.model) for c in candidates]
+    providers_list = [p for p, _ in pairs]
+    models_list = [m for _, m in pairs]
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT input_usd_per_1m, output_usd_per_1m
+            FROM provider_models
+            WHERE (provider, model_id) IN (
+                SELECT * FROM unnest($1::text[], $2::text[])
+            )
+            """,
+            providers_list,
+            models_list,
+        )
+    if not rows:
+        return Decimal("0")
+    max_in_rate = max(Decimal(str(r["input_usd_per_1m"])) for r in rows)
+    max_out_rate = max(Decimal(str(r["output_usd_per_1m"])) for r in rows)
+
+    raw_max = payload.get("max_completion_tokens")
+    if raw_max is None:
+        raw_max = payload.get("max_tokens")
+    if isinstance(raw_max, int) and not isinstance(raw_max, bool) and raw_max > 0:
+        est_out_tokens = raw_max
+    else:
+        est_out_tokens = 128
+
+    est_in_tokens = max(1, len(prompt_text) // 4) + 8
+    est_cost_usd = quantize_usd(
+        (Decimal(est_in_tokens) * max_in_rate + Decimal(est_out_tokens) * max_out_rate)
+        / Decimal("1000000")
+    )
+    return usd_to_inr(est_cost_usd, usd_to_inr_rate)
+
+
+async def _reserve_budget(db_pool, team_id: int, reserve_inr: Decimal) -> bool:
+    """Atomically reserve reserve_inr on teams row while spent_inr + reserved_inr stays under budget."""
+    async with db_pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            UPDATE teams
+            SET reserved_inr = reserved_inr + $1
+            WHERE id = $2
+              AND (
+                  budget_inr IS NULL
+                  OR (
+                      spent_inr + reserved_inr < budget_inr
+                      AND spent_inr + reserved_inr + $1 <= budget_inr
+                  )
+              )
+            RETURNING id
+            """,
+            reserve_inr,
+            team_id,
+        )
+    return row is not None
+
+
+async def _release_reservation(db_pool, team_id: int, reserve_inr: Decimal) -> None:
+    """Release an unused budget reservation (never drops reserved_inr below zero)."""
+    if reserve_inr <= 0:
+        return
+    try:
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE teams SET reserved_inr = GREATEST(0, reserved_inr - $1) WHERE id = $2",
+                reserve_inr,
+                team_id,
+            )
+    except Exception:
+        logger.warning("budget.release_failed team_id=%s", team_id, exc_info=True)
 
 
 async def _record_usage_ledger(
@@ -361,12 +471,16 @@ async def _record_usage_ledger(
     provider_name: str,
     model_id: str,
     usage: dict[str, Any] | None,
+    release_reserve_inr: Decimal = Decimal("0"),
 ) -> tuple[int, int, Decimal]:
-    """Persist one usage_ledger row (deduped by UNIQUE trace_id) and increment teams.spent_inr.
+    """Persist one usage_ledger row (deduped by UNIQUE trace_id), increment teams.spent_inr,
+    and release release_reserve_inr atomically in the same transaction.
 
     Returns (prompt_tokens, billable_output_tokens, cost_inr) for trace reuse.
     """
     if not isinstance(usage, dict):
+        if release_reserve_inr > 0:
+            await _release_reservation(db_pool, team_id, release_reserve_inr)
         return (0, 0, Decimal("0"))
     try:
         tokens = extract_billable_tokens(usage)
@@ -428,13 +542,27 @@ async def _record_usage_ledger(
                 )
                 if inserted_id is not None:
                     await conn.execute(
-                        "UPDATE teams SET spent_inr = spent_inr + $1 WHERE id = $2",
+                        """
+                        UPDATE teams
+                        SET spent_inr = spent_inr + $1,
+                            reserved_inr = GREATEST(0, reserved_inr - $2)
+                        WHERE id = $3
+                        """,
                         cost_inr,
+                        release_reserve_inr,
+                        team_id,
+                    )
+                elif release_reserve_inr > 0:
+                    await conn.execute(
+                        "UPDATE teams SET reserved_inr = GREATEST(0, reserved_inr - $1) WHERE id = $2",
+                        release_reserve_inr,
                         team_id,
                     )
         return (tokens.prompt_tokens, tokens.billable_output_tokens, cost_inr)
     except Exception:
         logger.warning("usage.record_failed trace_id=%s team_id=%s", trace_id, team_id, exc_info=True)
+        if release_reserve_inr > 0:
+            await _release_reservation(db_pool, team_id, release_reserve_inr)
         return (0, 0, Decimal("0"))
 
 
@@ -651,31 +779,34 @@ async def chat_completions(request: Request):
         payload = {**payload, "messages": redacted_messages}
         raw_prompt_text = extract_prompt_text(payload.get("messages"))
 
-    if team.budget_inr is not None and team.spent_inr >= team.budget_inr:
-        logger.info("chat.rejected trace_id=%s team_id=%s outcome=budget_exceeded", trace_id, team_id)
-        await tracer.emit_trace(
-            trace_id=trace_id,
-            team_id=team_id,
-            status_code=429,
-            outcome="budget_exceeded",
-            requested_model=req_model_for_trace,
-            is_stream=raw_stream,
-            latency_ms=int((time.monotonic() - req_start) * 1000),
-            error_code="budget_exceeded",
-            raw_prompt=raw_prompt_text,
-            extra_redacted_counts=input_redacted_counts or None,
-        )
-        hdrs = _tomato_headers(trace_id)
-        hdrs["X-Should-Retry"] = "false"
-        return _with_headers(
-            openai_error(
+    # Enforce global daily eval cap on EVERY gateway request from an eval team.
+    if team.is_eval:
+        daily_cap = Decimal(str(settings.eval_daily_budget_cap_inr))
+        if await _is_eval_daily_cap_exceeded(request.app.state.db_pool, daily_cap):
+            logger.info("chat.rejected trace_id=%s team_id=%s outcome=eval_daily_cap_exceeded", trace_id, team_id)
+            await tracer.emit_trace(
+                trace_id=trace_id,
+                team_id=team_id,
                 status_code=429,
-                message="Team budget exceeded.",
-                error_type="insufficient_quota",
-                code="budget_exceeded",
-            ),
-            hdrs,
-        )
+                outcome="eval_daily_cap_exceeded",
+                requested_model=req_model_for_trace,
+                is_stream=raw_stream,
+                latency_ms=int((time.monotonic() - req_start) * 1000),
+                error_code="eval_daily_cap_exceeded",
+                raw_prompt=raw_prompt_text,
+                extra_redacted_counts=input_redacted_counts or None,
+            )
+            hdrs = _tomato_headers(trace_id)
+            hdrs["X-Should-Retry"] = "false"
+            return _with_headers(
+                openai_error(
+                    status_code=429,
+                    message="Global daily eval budget cap exceeded.",
+                    error_type="insufficient_quota",
+                    code="eval_daily_cap_exceeded",
+                ),
+                hdrs,
+            )
 
     # Resolve routing policy directly from Postgres (no stale caching) and release immediately.
     header_policy = request.headers.get("x-tomato-policy")
@@ -746,10 +877,53 @@ async def chat_completions(request: Request):
     scope_hash = compute_scope_hash(requested_model, candidates, payload)
     cache_key = compute_cache_key(team_id, scope_hash, payload.get("messages"))
 
-    # Cache check runs strictly AFTER RPM -> blocked_topics -> budget.
+    # Atomically reserve estimated budget BEFORE cache lookup / provider calls.
+    # Released immediately on cache hits, errors, disconnects, or settled with actual usage.
+    reserved_inr = Decimal("0")
+    reservation_active = False
+    if team.budget_inr is not None:
+        reserved_inr = await _estimate_reservation_inr(
+            request.app.state.db_pool,
+            request.app.state.usd_to_inr_rate,
+            candidates,
+            payload,
+            raw_prompt_text,
+        )
+        admitted = await _reserve_budget(request.app.state.db_pool, team_id, reserved_inr)
+        if not admitted:
+            logger.info("chat.rejected trace_id=%s team_id=%s outcome=budget_exceeded", trace_id, team_id)
+            await tracer.emit_trace(
+                trace_id=trace_id,
+                team_id=team_id,
+                status_code=429,
+                outcome="budget_exceeded",
+                requested_model=requested_model,
+                is_stream=is_stream,
+                latency_ms=int((time.monotonic() - req_start) * 1000),
+                error_code="budget_exceeded",
+                raw_prompt=raw_prompt_text,
+                extra_redacted_counts=input_redacted_counts or None,
+            )
+            hdrs = _tomato_headers(trace_id)
+            hdrs["X-Should-Retry"] = "false"
+            return _with_headers(
+                openai_error(
+                    status_code=429,
+                    message="Team budget exceeded.",
+                    error_type="insufficient_quota",
+                    code="budget_exceeded",
+                ),
+                hdrs,
+            )
+        reservation_active = True
+
+    # Cache check runs strictly AFTER RPM -> blocked_topics -> redact -> daily cap -> budget reservation.
     if settings.cache_enabled and not effective_cache_bypass and cache_eligible:
         hit = await cache.lookup(team_id, scope_hash, cache_key, payload.get("messages"))
         if hit is not None:
+            if reservation_active:
+                await _release_reservation(request.app.state.db_pool, team_id, reserved_inr)
+                reservation_active = False
             logger.info(
                 "chat.cache trace_id=%s team_id=%s provider=%s status=%s",
                 trace_id,
@@ -887,7 +1061,9 @@ async def chat_completions(request: Request):
                             provider.name,
                             resolved_model,
                             usage_dict,
+                            release_reserve_inr=reserved_inr if reservation_active else Decimal("0"),
                         )
+                        reservation_active = False
                         if guardrail_active:
                             verdict = await safe_check_non_stream(
                                 request.app.state.moderation,
@@ -1027,6 +1203,9 @@ async def chat_completions(request: Request):
                         latency_ms,
                         cb_state,
                     )
+                    if reservation_active:
+                        await _release_reservation(request.app.state.db_pool, team_id, reserved_inr)
+                        reservation_active = False
                     await tracer.emit_trace(
                         trace_id=trace_id,
                         team_id=team_id,
@@ -1068,6 +1247,9 @@ async def chat_completions(request: Request):
                     # Non-retryable client error: never retry, never fall back, never trip CB.
                     if is_probe:
                         await cb.release_probe(provider.name)
+                    if reservation_active:
+                        await _release_reservation(request.app.state.db_pool, team_id, reserved_inr)
+                        reservation_active = False
                     cb_state = await cb.get_state(provider.name)
                     attempts.append(f"{provider.name}:{result.status_code}")
                     _log_attempt(
@@ -1178,6 +1360,9 @@ async def chat_completions(request: Request):
                 if status_kind == "client_error":
                     if is_probe:
                         await cb.release_probe(provider.name)
+                    if reservation_active:
+                        await _release_reservation(request.app.state.db_pool, team_id, reserved_inr)
+                        reservation_active = False
                     cb_state = await cb.get_state(provider.name)
                     attempts.append(f"{provider.name}:{status_code}")
                     _log_attempt(
@@ -1413,6 +1598,62 @@ async def chat_completions(request: Request):
                 stream_state["preview_parts"].append(piece)
                 stream_state["preview_len"] += len(piece)
 
+            recorded_usage = False
+            stream_reserve_inr = reserved_inr if reservation_active else Decimal("0")
+            reservation_active = False
+
+            async def settle_stream_once(
+                sink=usage_sink,
+                prov_name: str = provider.name,
+                mod_id: str = resolved_model,
+                used_fb: bool = used_fallback,
+                attempts_str: str = ",".join(attempts),
+                c_status: str = cache_status,
+                reserve_amt: Decimal = stream_reserve_inr,
+            ) -> None:
+                nonlocal recorded_usage
+                if recorded_usage:
+                    return
+                recorded_usage = True
+                p_tok, o_tok, c_inr = await _record_usage_ledger(
+                    request.app.state.db_pool,
+                    request.app.state.usd_to_inr_rate,
+                    trace_id,
+                    team_id,
+                    prov_name,
+                    mod_id,
+                    sink.get("usage"),
+                    release_reserve_inr=reserve_amt,
+                )
+                stream_preview = (
+                    "[BLOCKED_BY_OUTPUT_GUARDRAIL]"
+                    if stream_state["blocked"]
+                    else "".join(stream_state["preview_parts"])
+                    if stream_state["preview_parts"]
+                    else None
+                )
+                await tracer.emit_trace(
+                    trace_id=trace_id,
+                    team_id=team_id,
+                    status_code=200,
+                    outcome=stream_state["outcome"],
+                    requested_model=requested_model,
+                    provider=prov_name,
+                    model_id=mod_id,
+                    cache_status=c_status,
+                    fallback_used=used_fb,
+                    attempts=attempts_str,
+                    is_stream=True,
+                    latency_ms=int((time.monotonic() - req_start) * 1000),
+                    prompt_tokens=p_tok,
+                    billable_output_tokens=o_tok,
+                    cost_inr=c_inr,
+                    error_code=stream_state["error_code"],
+                    raw_prompt=raw_prompt_text,
+                    raw_response=stream_preview,
+                    extra_redacted_counts=input_redacted_counts or None,
+                )
+
             async def stream_with_disconnect_guard(
                 initial_chunk: bytes = first_chunk,
                 iterator=sse_iter,
@@ -1426,6 +1667,8 @@ async def chat_completions(request: Request):
                         stream_state["blocked"] = True
                         yield _output_block_sse
                         return
+                    if initial_chunk.strip() == b"data: [DONE]":
+                        await settle_stream_once()
                     _append_stream_preview(initial_chunk)
                     yield initial_chunk
                     async for chunk in iterator:
@@ -1451,6 +1694,9 @@ async def chat_completions(request: Request):
                             stream_state["blocked"] = True
                             yield _output_block_sse
                             break
+                        if chunk.strip() == b"data: [DONE]":
+                            # Settle real usage and release reservation BEFORE the response finishes.
+                            await settle_stream_once()
                         _append_stream_preview(chunk)
                         yield chunk
                 except (asyncio.CancelledError, GeneratorExit):
@@ -1464,60 +1710,11 @@ async def chat_completions(request: Request):
                 finally:
                     await closer()
 
-            recorded_usage = False
-
-            async def finalize_stream(
-                closer=close_upstream,
-                sink=usage_sink,
-                prov_name: str = provider.name,
-                mod_id: str = resolved_model,
-                used_fb: bool = used_fallback,
-                attempts_str: str = ",".join(attempts),
-                c_status: str = cache_status,
-            ) -> None:
-                nonlocal recorded_usage
+            async def finalize_stream(closer=close_upstream) -> None:
                 try:
                     await closer()
                 finally:
-                    if not recorded_usage:
-                        recorded_usage = True
-                        p_tok, o_tok, c_inr = await _record_usage_ledger(
-                            request.app.state.db_pool,
-                            request.app.state.usd_to_inr_rate,
-                            trace_id,
-                            team_id,
-                            prov_name,
-                            mod_id,
-                            sink.get("usage"),
-                        )
-                        stream_preview = (
-                            "[BLOCKED_BY_OUTPUT_GUARDRAIL]"
-                            if stream_state["blocked"]
-                            else "".join(stream_state["preview_parts"])
-                            if stream_state["preview_parts"]
-                            else None
-                        )
-                        await tracer.emit_trace(
-                            trace_id=trace_id,
-                            team_id=team_id,
-                            status_code=200,
-                            outcome=stream_state["outcome"],
-                            requested_model=requested_model,
-                            provider=prov_name,
-                            model_id=mod_id,
-                            cache_status=c_status,
-                            fallback_used=used_fb,
-                            attempts=attempts_str,
-                            is_stream=True,
-                            latency_ms=int((time.monotonic() - req_start) * 1000),
-                            prompt_tokens=p_tok,
-                            billable_output_tokens=o_tok,
-                            cost_inr=c_inr,
-                            error_code=stream_state["error_code"],
-                            raw_prompt=raw_prompt_text,
-                            raw_response=stream_preview,
-                            extra_redacted_counts=input_redacted_counts or None,
-                        )
+                    await settle_stream_once()
 
             stream_headers = {
                 **_tomato_headers(
@@ -1539,6 +1736,9 @@ async def chat_completions(request: Request):
             )
 
     # All candidates failed or were skipped.
+    if reservation_active:
+        await _release_reservation(request.app.state.db_pool, team_id, reserved_inr)
+        reservation_active = False
     if skipped_only:
         final_status = 503
         final_type = "server_error"

@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     rate_limit_default_cooldown_seconds: int = 10
     rate_limit_max_cooldown_seconds: int = 60
     usd_to_inr_rate: str = "92.74"
+    eval_daily_budget_cap_inr: float = 500.0
     cache_enabled: bool = True
     cache_ttl_seconds: int = 3600
     cache_similarity_threshold: float = 0.95

@@ -13,6 +13,7 @@ class ProviderConfig:
     strip_fields: tuple[str, ...] = ()
     strip_message_name: bool = False
     strip_tool_call_extra_content: bool = False
+    inject_missing_thought_signature: bool = False
     reject_n_not_one: bool = False
     kind: str = "openai_compat"
 
@@ -88,6 +89,13 @@ def parse_providers(raw: str) -> list[ProviderConfig]:
             )
         strip_tool_call_extra_content = raw_strip_extra
 
+        raw_inject_sig = item.get("inject_missing_thought_signature", False)
+        if not isinstance(raw_inject_sig, bool):
+            raise ValueError(
+                f"Provider '{name}' field 'inject_missing_thought_signature' must be a boolean."
+            )
+        inject_missing_thought_signature = raw_inject_sig
+
         raw_reject_n = item.get("reject_n_not_one", False)
         if not isinstance(raw_reject_n, bool):
             raise ValueError(f"Provider '{name}' field 'reject_n_not_one' must be a boolean.")
@@ -106,6 +114,7 @@ def parse_providers(raw: str) -> list[ProviderConfig]:
                 strip_fields=strip_fields,
                 strip_message_name=strip_message_name,
                 strip_tool_call_extra_content=strip_tool_call_extra_content,
+                inject_missing_thought_signature=inject_missing_thought_signature,
                 reject_n_not_one=reject_n_not_one,
                 kind=kind,
             )

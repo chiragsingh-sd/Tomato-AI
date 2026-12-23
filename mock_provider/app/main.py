@@ -128,9 +128,32 @@ _INSPECT_PII_RES = (
     re.compile(r"\b[A-Z]{5}\d{4}[A-Z]\b"),
     re.compile(r"(?<!\d)[2-9]\d{3}[\s-]?\d{4}[\s-]?\d{4}(?!\d)"),
     re.compile(
-        r"(?<!\d)(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)[\s.-]?|\d{3}[\s.-])\d{3}[\s.-]\d{4}(?!\d)|(?<!\d)(?:\+91[\s.-]?)?[6-9]\d{9}(?!\d)"
+        r"(?<!\d)(?<![A-Za-z]-)(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)[\s.-]?|\d{3}[\s.-])\d{3}[\s.-]\d{4}(?!\d)"
+        r"|(?<!\d)(?<![A-Za-z]-)(?:\+91[\s.-]?|0)?[6-9]\d{4}[\s.-]?\d{5}(?!\d)"
     ),
 )
+
+
+def _collect_json_scalars(value: Any, out: list[str]) -> None:
+    if isinstance(value, str):
+        out.append(value)
+    elif isinstance(value, int) and not isinstance(value, bool):
+        out.append(str(value))
+    elif isinstance(value, list):
+        for item in value:
+            _collect_json_scalars(item, out)
+    elif isinstance(value, dict):
+        for v in value.values():
+            _collect_json_scalars(v, out)
+
+
+def _collect_arguments_texts(raw_args: str, out: list[str]) -> None:
+    try:
+        parsed = json.loads(raw_args)
+    except ValueError:
+        out.append(raw_args)
+        return
+    _collect_json_scalars(parsed, out)
 
 
 def _collect_message_texts(messages: list[dict[str, Any]]) -> list[str]:
@@ -151,10 +174,10 @@ def _collect_message_texts(messages: list[dict[str, Any]]) -> list[str]:
                 if isinstance(tc, dict) and isinstance(tc.get("function"), dict):
                     args = tc["function"].get("arguments")
                     if isinstance(args, str):
-                        texts.append(args)
+                        _collect_arguments_texts(args, texts)
         fc = m.get("function_call")
         if isinstance(fc, dict) and isinstance(fc.get("arguments"), str):
-            texts.append(fc["arguments"])
+            _collect_arguments_texts(fc["arguments"], texts)
     return texts
 
 

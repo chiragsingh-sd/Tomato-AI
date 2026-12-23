@@ -169,6 +169,36 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                 cleaned_messages.append(msg)
             prepared["messages"] = cleaned_messages
 
+        if self.provider.inject_missing_thought_signature and isinstance(prepared.get("messages"), list):
+            cleaned_messages = []
+            for msg in prepared["messages"]:
+                if isinstance(msg, dict) and isinstance(msg.get("tool_calls"), list):
+                    tcs_changed = False
+                    new_tcs = []
+                    for tc in msg["tool_calls"]:
+                        if isinstance(tc, dict):
+                            extra = tc.get("extra_content")
+                            google_block = extra.get("google") if isinstance(extra, dict) else None
+                            sig = google_block.get("thought_signature") if isinstance(google_block, dict) else None
+                            if not isinstance(sig, str) or not sig.strip():
+                                new_google = dict(google_block) if isinstance(google_block, dict) else {}
+                                new_google["thought_signature"] = "skip_thought_signature_validator"
+                                new_extra = dict(extra) if isinstance(extra, dict) else {}
+                                new_extra["google"] = new_google
+                                tc_copy = dict(tc)
+                                tc_copy["extra_content"] = new_extra
+                                new_tcs.append(tc_copy)
+                                tcs_changed = True
+                                continue
+                        new_tcs.append(tc)
+                    if tcs_changed:
+                        msg_copy = dict(msg)
+                        msg_copy["tool_calls"] = new_tcs
+                        cleaned_messages.append(msg_copy)
+                        continue
+                cleaned_messages.append(msg)
+            prepared["messages"] = cleaned_messages
+
         if self.provider.reasoning_effort_default and "reasoning_effort" not in prepared:
             prepared["reasoning_effort"] = self.provider.reasoning_effort_default
 

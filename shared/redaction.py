@@ -42,7 +42,8 @@ _AADHAAR_RE = re.compile(
     r"(?<!\d)[2-9]\d{3}[\s-]?\d{4}[\s-]?\d{4}(?!\d)"
 )
 _PHONE_RE = re.compile(
-    r"(?<!\d)(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)[\s.-]?|\d{3}[\s.-])\d{3}[\s.-]\d{4}(?!\d)|(?<!\d)(?:\+91[\s.-]?)?[6-9]\d{9}(?!\d)"
+    r"(?<!\d)(?<![A-Za-z]-)(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)[\s.-]?|\d{3}[\s.-])\d{3}[\s.-]\d{4}(?!\d)"
+    r"|(?<!\d)(?<![A-Za-z]-)(?:\+91[\s.-]?|0)?[6-9]\d{4}[\s.-]?\d{5}(?!\d)"
 )
 
 
@@ -138,10 +139,15 @@ def merge_redaction_counts(*dicts: dict[str, int]) -> dict[str, int]:
 
 
 def _redact_json_value(value: Any) -> tuple[Any, dict[str, int], bool]:
-    """Recursively redact strings inside parsed JSON while keeping structure valid."""
+    """Recursively redact strings and numeric PII inside parsed JSON while keeping structure valid."""
     if isinstance(value, str):
         redacted, counts = redact_text(value)
         return redacted, counts, bool(counts)
+    if isinstance(value, int) and not isinstance(value, bool):
+        redacted, counts = redact_text(str(value))
+        if counts:
+            return redacted, counts, True
+        return value, {}, False
     if isinstance(value, list):
         counts: dict[str, int] = {}
         changed = False

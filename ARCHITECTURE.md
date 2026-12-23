@@ -1,30 +1,34 @@
-# Tomato AI Platform — Stage 6B Design
+# Tomato AI Platform — Architecture
 
-Describes the **current Stage 6B request, limits, cache, billing, output guardrails, async traces, resilience, and automated eval runner flow**. Admin/observability UI and LLM-judge moderation adapters are later stages.
+Describes the **current implemented request, redaction, limits, budget reservation, cache, billing, output guardrails, async traces, resilience, and automated eval runner flow** (migrations `001`–`009`). Features not yet implemented (key rotation/revocation APIs, built-in `cheapest`/`fastest`/`best_quality` policies, per-team token budgets, real embedding model, runtime cache hit-rate metric endpoint, JSON-schema validation/repair retry, prompt registry, observability dashboard, refund reference agent, load tests, and shadow traffic) are intentionally omitted here.
 
 ## Request & Enforcement Flow
 
-1. **Auth & team context:** Gateway authenticates the Bearer key against Postgres (`api_keys` joined with `teams`: `routing_policy`, `rpm`, `budget_inr`, `spent_inr`, `blocked_topics`) and releases the DB connection immediately.
-2. **Pre-flight checks (order: `RPM -> blocked_topics -> budget -> cache`):**
-   - **RPM (`gateway/app/limits.py`):** Atomic Redis Lua fixed-window counter (`rpm:{team_id}:{minute_bucket}`, `EX 65`). Counts cache hits too. Rejects with `429 rate_limit_error` + `Retry-After: max(1, ttl)`. Fails open on `RedisError`.
-   - **`blocked_topics` (`gateway/app/limits.py`):** Case-insensitive escaped regex across `role == "user"` messages only (matches unredacted text); rejects with `400 content_policy_violation`. Never logs prompt text.
-   - **Budget:** Authoritative Postgres check (`budget_inr is not None and spent_inr >= budget_inr`; `budget_inr=0` blocks immediately). Rejects with `402 budget_exceeded`.
+1. **Auth & team context:** Gateway authenticates the Bearer key against Postgres (`api_keys` joined with `teams`: `key_id`, `team_id`, `routing_policy`, `rpm`, `budget_inr`, `spent_inr`, `blocked_topics`, `output_guardrail_mode`, `blocked_output_topics`, `redact_output_secrets`, `is_eval`) and releases the DB connection immediately.
+2. **Pre-flight checks (order: `per-key RPM -> blocked_topics -> pre-provider PII redaction -> global daily eval cap -> policy resolve -> atomic ₹ reservation -> cache`):**
+   - **Per-key RPM (`gateway/app/limits.py`):** Atomic Redis Lua fixed-window counter keyed by API key (`rpm:key:{key_id}:{minute_bucket}`, `EX 65`). Counts cache hits too. Rejects with `429 rate_limit_error` + `Retry-After: max(1, ttl)`. Fails open on `RedisError`.
+   - **`blocked_topics` (`gateway/app/limits.py`):** Case-insensitive escaped regex across `role == "user"` messages only (runs on unredacted text before redaction); rejects with `400 content_policy_violation`. Never logs prompt text.
+   - **Pre-provider PII & secret redaction (`shared/redaction.py`):** `redact_messages()` runs **before** global daily cap, cache, embeddings, provider calls, and traces. Covers all message roles (`content` strings, `type == "text"` parts, `tool` results, JSON-aware `tool_calls[].function.arguments`, and `function_call.arguments`), including Indian phone formats (`98765 43210`, `+91 98765-43210`, `098765 43210`) and integer JSON phone values while skipping `ORD-` order IDs. Strict order: Bearer tokens → prefixed API keys → emails → SSN → PAN → Luhn-valid credit cards → Aadhaar-like → phone numbers. Any request where redaction fired bypasses cache (`X-Tomato-Cache: BYPASS`).
+   - **Global daily eval cap (`migrations/008_eval_caps.sql`, `control_plane/app/main.py`, `gateway/app/main.py`):** `POST /api/eval/team` marks teams `is_eval = true`, returns HTTP `200`, applies defaults when omitted (`EVAL_TEAM_DEFAULT_RPM=30`, `EVAL_TEAM_DEFAULT_BUDGET_INR=10.0`), rejects values above `EVAL_TEAM_MAX_RPM=120` / `EVAL_TEAM_MAX_BUDGET_INR=100.0` with `422` (without echoing `input`), and rejects both team creation and every gateway request from eval teams with `429 eval_daily_cap_exceeded` (`X-Should-Retry: false`) once today's eval spend (+ active eval `reserved_inr` in gateway) hits `EVAL_DAILY_BUDGET_CAP_INR=500.0`.
+   - **Atomic ₹ budget reservation (`migrations/009_budget_reservations.sql`, `gateway/app/main.py`):** When `budget_inr is not None`, gateway estimates an upper-bound INR cost from `provider_models` rates (`max_completion_tokens`/`max_tokens` or default `128` output tokens + `len(prompt)//4 + 8` input tokens) and executes an atomic `UPDATE teams SET reserved_inr = reserved_inr + $1 WHERE id = $2 AND spent_inr + reserved_inr < budget_inr AND spent_inr + reserved_inr + $1 <= budget_inr`. Rejects with `429 insufficient_quota` / `code="budget_exceeded"` and `X-Should-Retry: false`. Released on cache hits, non-dict `200` bodies, upstream `client_error`, all-candidates-failed, and disconnects; settled atomically alongside `spent_inr` inside `_record_usage_ledger`.
    - **Response cache (`gateway/app/cache.py`, `migrations/005_response_cache.sql`):**
-     - Non-streaming only; skips `tools`, `tool_choice`, `n != 1`, `temperature > 0.2`, `x-mock-fail-map` (when `ALLOW_MOCK_HEADERS=true`), and fallback responses.
+     - Non-streaming only; skips `tools`, `tool_choice`, `n != 1`, `temperature > 0.2`, `x-mock-fail-map` (when `ALLOW_MOCK_HEADERS=true`), fallback responses, active output guardrails, `X-Tomato-Chaos`, and PII-redacted requests.
      - Strictly scoped by `team_id`, `scope_hash` (resolved candidate chain + `requested_model` + generation params), `embedder_id`, and `expires_at > NOW()`.
      - Exact `cache_key` lookup first, then `pgvector` HNSW cosine similarity (`>= CACHE_SIMILARITY_THRESHOLD`) using pluggable `EmbeddingProvider` (default offline `LocalHashEmbedder(dim=64)` over all message roles including `system`; returns `None` for zero-norm inputs).
      - Honors `X-Tomato-Cache-Control: no-cache|no-store` (strict -> `400` on unknown values) and standard `Cache-Control` bypass tokens (`X-Tomato-Cache: BYPASS`). Fails open on cache errors.
-3. **Resilience & routing (`gateway/app/routing.py`, `gateway/app/resilience.py`):** Policy candidate chain, explicit model pinning, `X-Tomato-Allow-Fallback`, jittered backoff retries, total deadline, Redis circuit breaker (atomic `half_open` probe lock), separate `429` cooldown, and streaming pre-first-chunk fallback.
-4. **Billing & usage ledger (`migrations/004_usage_ledger.sql`, `shared/pricing.py`):** Injects upstream `stream_options.include_usage=true` (unless stripped), hides usage chunks from clients who didn't ask, persists one-shot `BackgroundTask` ledger rows (`UNIQUE (trace_id)`), and increments `teams.spent_inr` atomically. Returns `(prompt_tokens, billable_output_tokens, cost_inr)` for reuse by tracing.
-5. **Async traces & deterministic PII redaction (`shared/redaction.py`, `gateway/app/tracing.py`, `trace_worker/app/main.py`, `migrations/006_request_traces.sql`):**
-   - Gateway runs deterministic redaction in strict order (Bearer tokens → prefixed API keys → emails → SSN → PAN → Luhn-valid credit cards → Aadhaar-like → phone numbers, with digit-boundary lookarounds) **before** calling `XADD` into Redis Streams (`MAXLEN ~`). Upstream prompts are **never** mutated.
-   - Redact first, then truncate previews to `TRACES_PREVIEW_MAX_CHARS=240` (or `NULL` when `TRACES_INCLUDE_PREVIEWS=false`). Streaming buffers at most `2048` chars of text deltas.
+3. **Resilience, chaos, routing & provider quirks (`gateway/app/routing.py`, `gateway/app/resilience.py`, `gateway/app/adapters/openai_compat.py`):**
+   - Policy candidate chain, explicit model pinning, `X-Tomato-Allow-Fallback`, jittered backoff retries, total deadline, Redis circuit breaker (atomic `half_open` probe lock), separate `429` cooldown, and streaming pre-first-chunk fallback.
+   - `X-Tomato-Chaos: fail-provider=<name>` is always active (not gated by `ALLOW_MOCK_HEADERS`), applies to a single request, skips cache, runs before `cb.allow_request()` so it never trips the breaker or consumes a `half_open` probe, and appends other configured providers if all policy candidates are skipped and fallback is allowed.
+   - `strip_tool_call_extra_content` (`groq`: `true`) strips `extra_content`/`thought_signature` on a shallow copy without mutating the request payload. `inject_missing_thought_signature` (`gemini`: `true`) injects `extra_content.google.thought_signature = "skip_thought_signature_validator"` only when missing/blank, never overwriting a real signature.
+4. **Billing & usage ledger (`migrations/004_usage_ledger.sql`, `shared/pricing.py`):** Injects upstream `stream_options.include_usage=true` (unless stripped), hides usage chunks from clients who didn't ask, persists deduped ledger rows (`UNIQUE (trace_id)`), increments `teams.spent_inr`, and releases `teams.reserved_inr` in the same DB transaction. Non-streaming settles before returning; streaming calls `settle_stream_once()` before yielding `data: [DONE]` with Starlette `BackgroundTask` as the idempotent safety net for disconnects/errors. Returns `(prompt_tokens, billable_output_tokens, cost_inr)` for trace reuse.
+5. **Async traces (`gateway/app/tracing.py`, `trace_worker/app/main.py`, `migrations/006_request_traces.sql`):**
+   - Gateway redacts previews before `XADD` into Redis Streams (`MAXLEN ~`) and merges `input_redacted_counts` + output redaction counts. Redact first, then truncate previews to `TRACES_PREVIEW_MAX_CHARS=240` (or `NULL` when `TRACES_INCLUDE_PREVIEWS=false`). Streaming buffers at most `2048` chars of text deltas.
    - Dedicated `trace-worker` creates the consumer group at `id='0'`, drains pending entries on startup, periodically reclaims idle entries via `XAUTOCLAIM`, caps deliveries at `5` via `XPENDING`, recreates groups on `NOGROUP`, safely `XACK`s poison pills, and inserts idempotently with `ON CONFLICT (trace_id) DO NOTHING`.
    - Previews and raw messages are **never** logged to container logs.
-6. **Automated Eval Runner (`evals/runner.py`, `evals/datasets/stage6a_core.jsonl`):**
+6. **Automated Eval Runner (`evals/runner.py`):**
    - Standalone HTTP-only CLI talking strictly to Caddy (`python -m evals.runner`). Defaults to `--mode mock`; `--mode live` requires `--confirm-live`, skips `mock_only` cases, and strips `x-mock-*` headers.
    - Creates one isolated team/key per case when eval hooks are enabled; resets circuit breakers once at startup (and after fallback cases) in mock mode without wiping `request_traces`/`response_cache` unless `--reset-state` is passed.
-   - Writes redacted JSON + Markdown reports to `evals/reports/` (gitignored), uses `Decimal` for cost accounting and nearest-rank `p50`/`p95` latency, computes `pass_rate = passed / executed`, and enforces threshold exit codes (`0` vs `1`). Includes `stage6a_core.jsonl` and `stage6b_guardrails.jsonl`.
+   - Writes redacted JSON + Markdown reports to `evals/reports/` (gitignored), uses `Decimal` for cost accounting and nearest-rank `p50`/`p95` latency, computes `pass_rate = passed / executed`, and enforces threshold exit codes (`0` vs `1`). Datasets: `stage6a_core.jsonl` and `stage6b_guardrails.jsonl`.
    - All 8 mock-mode Compose containers define healthchecks (`caddy` probes `127.0.0.1:2019/config/`; `trace-worker` checks `/tmp/trace_worker_heartbeat` mtime `< 30s`, updated strictly after successful Redis operations).
 7. **Output Guardrails & Pluggable Moderation (`migrations/007_output_guardrails.sql`, `gateway/app/moderation.py`):**
    - Opt-in per team (`output_guardrail_mode`: `'off'` default | `'block'` | `'redact'`, `blocked_output_topics`, `redact_output_secrets`). When active, cache lookup and store are bypassed (`X-Tomato-Cache: BYPASS`).
@@ -36,6 +40,12 @@ Describes the **current Stage 6B request, limits, cache, billing, output guardra
 
 | Variable | Default (live) | Mock override |
 |---|---|---|
+| `EVAL_HOOKS_ENABLED` | `false` (`true` in `.env.example`) | inherited |
+| `EVAL_TEAM_DEFAULT_RPM` | `30` | `30` |
+| `EVAL_TEAM_MAX_RPM` | `120` | `120` |
+| `EVAL_TEAM_DEFAULT_BUDGET_INR` | `10.0` | `10.0` |
+| `EVAL_TEAM_MAX_BUDGET_INR` | `100.0` | `100.0` |
+| `EVAL_DAILY_BUDGET_CAP_INR` | `500.0` | `500.0` |
 | `OUTPUT_GUARDRAIL_FAIL_MODE` | `open` | `open` |
 | `TRACES_ENABLED` | `true` | `true` |
 | `TRACES_STREAM_KEY` | `tomato:traces` | `tomato:traces` |
