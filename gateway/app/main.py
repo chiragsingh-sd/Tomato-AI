@@ -79,6 +79,9 @@ class TeamContext:
     blocked_output_topics: list[str] = None  # type: ignore[assignment]
     redact_output_secrets: bool = False
     is_eval: bool = False
+    token_budget: int | None = None
+    tokens_used: int = 0
+    tokens_reserved: int = 0
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 # Prevent httpx/httpcore from ever logging headers or URLs at debug level.
@@ -319,7 +322,8 @@ async def _authenticate(request: Request) -> tuple[TeamContext | None, JSONRespo
         row = await conn.fetchrow(
             """
             SELECT ak.id AS key_id, ak.team_id, t.routing_policy, t.rpm, t.budget_inr, t.spent_inr, t.blocked_topics,
-                   t.output_guardrail_mode, t.blocked_output_topics, t.redact_output_secrets, t.is_eval
+                   t.output_guardrail_mode, t.blocked_output_topics, t.redact_output_secrets, t.is_eval,
+                   t.token_budget, t.tokens_used, t.tokens_reserved
             FROM api_keys ak
             JOIN teams t ON t.id = ak.team_id
             WHERE ak.key_hash = $1 AND ak.revoked_at IS NULL
@@ -350,6 +354,9 @@ async def _authenticate(request: Request) -> tuple[TeamContext | None, JSONRespo
             blocked_output_topics=list(row["blocked_output_topics"] or []),
             redact_output_secrets=bool(row["redact_output_secrets"]),
             is_eval=bool(row["is_eval"]),
+            token_budget=int(row["token_budget"]) if row["token_budget"] is not None else None,
+            tokens_used=int(row["tokens_used"] or 0),
+            tokens_reserved=int(row["tokens_reserved"] or 0),
         ),
         None,
     )
@@ -379,16 +386,27 @@ async def _is_eval_daily_cap_exceeded(db_pool, daily_cap_inr: Decimal) -> bool:
     return total >= daily_cap_inr
 
 
-async def _estimate_reservation_inr(
+async def _estimate_reservation(
     db_pool,
     usd_to_inr_rate: Decimal,
     candidates: list[Candidate],
     payload: dict[str, Any],
     prompt_text: str,
-) -> Decimal:
-    """Estimate conservative upper-bound INR cost to reserve atomically before provider calls."""
+) -> tuple[Decimal, int]:
+    """Estimate conservative upper-bound (cost_inr, tokens) to reserve atomically before provider calls."""
+    raw_max = payload.get("max_completion_tokens")
+    if raw_max is None:
+        raw_max = payload.get("max_tokens")
+    if isinstance(raw_max, int) and not isinstance(raw_max, bool) and raw_max > 0:
+        est_out_tokens = raw_max
+    else:
+        est_out_tokens = 128
+
+    est_in_tokens = max(1, len(prompt_text) // 4) + 8
+    est_tokens = est_in_tokens + est_out_tokens
+
     if not candidates:
-        return Decimal("0")
+        return Decimal("0"), est_tokens
     pairs = [(c.provider.name, c.model) for c in candidates]
     providers_list = [p for p, _ in pairs]
     models_list = [m for _, m in pairs]
@@ -405,34 +423,31 @@ async def _estimate_reservation_inr(
             models_list,
         )
     if not rows:
-        return Decimal("0")
+        return Decimal("0"), est_tokens
     max_in_rate = max(Decimal(str(r["input_usd_per_1m"])) for r in rows)
     max_out_rate = max(Decimal(str(r["output_usd_per_1m"])) for r in rows)
 
-    raw_max = payload.get("max_completion_tokens")
-    if raw_max is None:
-        raw_max = payload.get("max_tokens")
-    if isinstance(raw_max, int) and not isinstance(raw_max, bool) and raw_max > 0:
-        est_out_tokens = raw_max
-    else:
-        est_out_tokens = 128
-
-    est_in_tokens = max(1, len(prompt_text) // 4) + 8
     est_cost_usd = quantize_usd(
         (Decimal(est_in_tokens) * max_in_rate + Decimal(est_out_tokens) * max_out_rate)
         / Decimal("1000000")
     )
-    return usd_to_inr(est_cost_usd, usd_to_inr_rate)
+    return usd_to_inr(est_cost_usd, usd_to_inr_rate), est_tokens
 
 
-async def _reserve_budget(db_pool, team_id: int, reserve_inr: Decimal) -> bool:
-    """Atomically reserve reserve_inr on teams row while spent_inr + reserved_inr stays under budget."""
+async def _reserve_budgets(
+    db_pool,
+    team_id: int,
+    reserve_inr: Decimal,
+    reserve_tokens: int,
+) -> tuple[bool, str | None]:
+    """Atomically reserve both INR and token budgets in a single SQL UPDATE on teams."""
     async with db_pool.acquire() as conn:
         row = await conn.fetchrow(
             """
             UPDATE teams
-            SET reserved_inr = reserved_inr + $1
-            WHERE id = $2
+            SET reserved_inr = reserved_inr + $1,
+                tokens_reserved = tokens_reserved + $2
+            WHERE id = $3
               AND (
                   budget_inr IS NULL
                   OR (
@@ -440,23 +455,64 @@ async def _reserve_budget(db_pool, team_id: int, reserve_inr: Decimal) -> bool:
                       AND spent_inr + reserved_inr + $1 <= budget_inr
                   )
               )
+              AND (
+                  token_budget IS NULL
+                  OR (
+                      tokens_used + tokens_reserved < token_budget
+                      AND tokens_used + tokens_reserved + $2 <= token_budget
+                  )
+              )
             RETURNING id
             """,
             reserve_inr,
+            reserve_tokens,
             team_id,
         )
-    return row is not None
+        if row is not None:
+            return True, None
+        state = await conn.fetchrow(
+            """
+            SELECT budget_inr, spent_inr, reserved_inr, token_budget, tokens_used, tokens_reserved
+            FROM teams
+            WHERE id = $1
+            """,
+            team_id,
+        )
+    if state is not None and state["budget_inr"] is not None:
+        b_inr = Decimal(str(state["budget_inr"]))
+        s_inr = Decimal(str(state["spent_inr"] or 0))
+        r_inr = Decimal(str(state["reserved_inr"] or 0))
+        if s_inr + r_inr >= b_inr or s_inr + r_inr + reserve_inr > b_inr:
+            return False, "budget_exceeded"
+    if state is not None and state["token_budget"] is not None:
+        t_bud = int(state["token_budget"])
+        t_used = int(state["tokens_used"] or 0)
+        t_res = int(state["tokens_reserved"] or 0)
+        if t_used + t_res >= t_bud or t_used + t_res + reserve_tokens > t_bud:
+            return False, "token_budget_exceeded"
+    return False, "budget_exceeded"
 
 
-async def _release_reservation(db_pool, team_id: int, reserve_inr: Decimal) -> None:
-    """Release an unused budget reservation (never drops reserved_inr below zero)."""
-    if reserve_inr <= 0:
+async def _release_reservation(
+    db_pool,
+    team_id: int,
+    reserve_inr: Decimal,
+    reserve_tokens: int = 0,
+) -> None:
+    """Release unused INR and token reservations atomically (never drops below zero)."""
+    if reserve_inr <= 0 and reserve_tokens <= 0:
         return
     try:
         async with db_pool.acquire() as conn:
             await conn.execute(
-                "UPDATE teams SET reserved_inr = GREATEST(0, reserved_inr - $1) WHERE id = $2",
+                """
+                UPDATE teams
+                SET reserved_inr = GREATEST(0, reserved_inr - $1),
+                    tokens_reserved = GREATEST(0, tokens_reserved - $2)
+                WHERE id = $3
+                """,
                 reserve_inr,
+                reserve_tokens,
                 team_id,
             )
     except Exception:
@@ -472,18 +528,19 @@ async def _record_usage_ledger(
     model_id: str,
     usage: dict[str, Any] | None,
     release_reserve_inr: Decimal = Decimal("0"),
+    release_reserve_tokens: int = 0,
 ) -> tuple[int, int, Decimal]:
-    """Persist one usage_ledger row (deduped by UNIQUE trace_id), increment teams.spent_inr,
-    and release release_reserve_inr atomically in the same transaction.
+    """Persist one usage_ledger row (deduped by UNIQUE trace_id), increment teams.spent_inr
+    and teams.tokens_used, and release reservations atomically in the same transaction.
 
     Returns (prompt_tokens, billable_output_tokens, cost_inr) for trace reuse.
     """
     if not isinstance(usage, dict):
-        if release_reserve_inr > 0:
-            await _release_reservation(db_pool, team_id, release_reserve_inr)
+        await _release_reservation(db_pool, team_id, release_reserve_inr, release_reserve_tokens)
         return (0, 0, Decimal("0"))
     try:
         tokens = extract_billable_tokens(usage)
+        actual_tokens = tokens.prompt_tokens + tokens.billable_output_tokens
         async with db_pool.acquire() as conn:
             price_row = await conn.fetchrow(
                 """
@@ -545,24 +602,33 @@ async def _record_usage_ledger(
                         """
                         UPDATE teams
                         SET spent_inr = spent_inr + $1,
-                            reserved_inr = GREATEST(0, reserved_inr - $2)
-                        WHERE id = $3
+                            reserved_inr = GREATEST(0, reserved_inr - $2),
+                            tokens_used = tokens_used + $3,
+                            tokens_reserved = GREATEST(0, tokens_reserved - $4)
+                        WHERE id = $5
                         """,
                         cost_inr,
                         release_reserve_inr,
+                        actual_tokens,
+                        release_reserve_tokens,
                         team_id,
                     )
-                elif release_reserve_inr > 0:
+                elif release_reserve_inr > 0 or release_reserve_tokens > 0:
                     await conn.execute(
-                        "UPDATE teams SET reserved_inr = GREATEST(0, reserved_inr - $1) WHERE id = $2",
+                        """
+                        UPDATE teams
+                        SET reserved_inr = GREATEST(0, reserved_inr - $1),
+                            tokens_reserved = GREATEST(0, tokens_reserved - $2)
+                        WHERE id = $3
+                        """,
                         release_reserve_inr,
+                        release_reserve_tokens,
                         team_id,
                     )
         return (tokens.prompt_tokens, tokens.billable_output_tokens, cost_inr)
     except Exception:
         logger.warning("usage.record_failed trace_id=%s team_id=%s", trace_id, team_id, exc_info=True)
-        if release_reserve_inr > 0:
-            await _release_reservation(db_pool, team_id, release_reserve_inr)
+        await _release_reservation(db_pool, team_id, release_reserve_inr, release_reserve_tokens)
         return (0, 0, Decimal("0"))
 
 
@@ -808,6 +874,33 @@ async def chat_completions(request: Request):
                 hdrs,
             )
 
+    # Zero-budget fast-path before cache / policy / upstream / circuit breakers.
+    if team.token_budget is not None and (team.tokens_used + team.tokens_reserved) >= team.token_budget:
+        logger.info("chat.rejected trace_id=%s team_id=%s outcome=token_budget_exceeded", trace_id, team_id)
+        await tracer.emit_trace(
+            trace_id=trace_id,
+            team_id=team_id,
+            status_code=429,
+            outcome="token_budget_exceeded",
+            requested_model=req_model_for_trace,
+            is_stream=raw_stream,
+            latency_ms=int((time.monotonic() - req_start) * 1000),
+            error_code="token_budget_exceeded",
+            raw_prompt=raw_prompt_text,
+            extra_redacted_counts=input_redacted_counts or None,
+        )
+        hdrs = _tomato_headers(trace_id)
+        hdrs["X-Should-Retry"] = "false"
+        return _with_headers(
+            openai_error(
+                status_code=429,
+                message="Team token budget exceeded.",
+                error_type="insufficient_quota",
+                code="token_budget_exceeded",
+            ),
+            hdrs,
+        )
+
     # Resolve routing policy directly from Postgres (no stale caching) and release immediately.
     header_policy = request.headers.get("x-tomato-policy")
     if header_policy is not None and header_policy.strip():
@@ -877,30 +970,44 @@ async def chat_completions(request: Request):
     scope_hash = compute_scope_hash(requested_model, candidates, payload)
     cache_key = compute_cache_key(team_id, scope_hash, payload.get("messages"))
 
-    # Atomically reserve estimated budget BEFORE cache lookup / provider calls.
+    # Atomically reserve estimated INR and token budgets in ONE SQL UPDATE before cache/provider calls.
     # Released immediately on cache hits, errors, disconnects, or settled with actual usage.
     reserved_inr = Decimal("0")
-    reservation_active = False
-    if team.budget_inr is not None:
-        reserved_inr = await _estimate_reservation_inr(
+    reserved_tokens = 0
+    reservation_closed = True
+    if team.budget_inr is not None or team.token_budget is not None:
+        est_inr, est_tokens = await _estimate_reservation(
             request.app.state.db_pool,
             request.app.state.usd_to_inr_rate,
             candidates,
             payload,
             raw_prompt_text,
         )
-        admitted = await _reserve_budget(request.app.state.db_pool, team_id, reserved_inr)
+        reserved_inr = est_inr if team.budget_inr is not None else Decimal("0")
+        reserved_tokens = est_tokens if team.token_budget is not None else 0
+        admitted, reject_code = await _reserve_budgets(
+            request.app.state.db_pool,
+            team_id,
+            reserved_inr,
+            reserved_tokens,
+        )
         if not admitted:
-            logger.info("chat.rejected trace_id=%s team_id=%s outcome=budget_exceeded", trace_id, team_id)
+            err_code = reject_code or "budget_exceeded"
+            err_msg = (
+                "Team token budget exceeded."
+                if err_code == "token_budget_exceeded"
+                else "Team budget exceeded."
+            )
+            logger.info("chat.rejected trace_id=%s team_id=%s outcome=%s", trace_id, team_id, err_code)
             await tracer.emit_trace(
                 trace_id=trace_id,
                 team_id=team_id,
                 status_code=429,
-                outcome="budget_exceeded",
+                outcome=err_code,
                 requested_model=requested_model,
                 is_stream=is_stream,
                 latency_ms=int((time.monotonic() - req_start) * 1000),
-                error_code="budget_exceeded",
+                error_code=err_code,
                 raw_prompt=raw_prompt_text,
                 extra_redacted_counts=input_redacted_counts or None,
             )
@@ -909,462 +1016,539 @@ async def chat_completions(request: Request):
             return _with_headers(
                 openai_error(
                     status_code=429,
-                    message="Team budget exceeded.",
+                    message=err_msg,
                     error_type="insufficient_quota",
-                    code="budget_exceeded",
+                    code=err_code,
                 ),
                 hdrs,
             )
-        reservation_active = True
+        reservation_closed = False
 
-    # Cache check runs strictly AFTER RPM -> blocked_topics -> redact -> daily cap -> budget reservation.
-    if settings.cache_enabled and not effective_cache_bypass and cache_eligible:
-        hit = await cache.lookup(team_id, scope_hash, cache_key, payload.get("messages"))
-        if hit is not None:
-            if reservation_active:
-                await _release_reservation(request.app.state.db_pool, team_id, reserved_inr)
-                reservation_active = False
-            logger.info(
-                "chat.cache trace_id=%s team_id=%s provider=%s status=%s",
-                trace_id,
+    async def _release_once() -> None:
+        nonlocal reservation_closed
+        if not reservation_closed:
+            reservation_closed = True
+            await _release_reservation(
+                request.app.state.db_pool,
                 team_id,
-                hit.provider,
-                hit.status,
+                reserved_inr,
+                reserved_tokens,
             )
-            await tracer.emit_trace(
-                trace_id=trace_id,
-                team_id=team_id,
-                status_code=200,
-                outcome="cache_hit_semantic" if hit.status == "HIT_SEMANTIC" else "cache_hit",
-                requested_model=requested_model,
-                provider=hit.provider,
-                model_id=hit.model_id,
-                cache_status=hit.status,
-                fallback_used=False,
-                attempts="cache",
-                is_stream=False,
-                latency_ms=int((time.monotonic() - req_start) * 1000),
-                raw_prompt=raw_prompt_text,
-                raw_response=extract_response_text(hit.response_body),
-            )
-            return _with_headers(
-                JSONResponse(status_code=200, content=hit.response_body),
-                _tomato_headers(
+
+    async def _run_with_reservation():
+        nonlocal reservation_closed
+
+        # Cache check runs strictly AFTER RPM -> blocked_topics -> redact -> daily cap -> budget reservation.
+        if settings.cache_enabled and not effective_cache_bypass and cache_eligible:
+            hit = await cache.lookup(team_id, scope_hash, cache_key, payload.get("messages"))
+            if hit is not None:
+                await _release_once()
+                logger.info(
+                    "chat.cache trace_id=%s team_id=%s provider=%s status=%s",
                     trace_id,
+                    team_id,
                     hit.provider,
-                    fallback=False,
-                    attempts=["cache"],
-                    cache_status=hit.status,
-                    guardrail_status="OFF",
-                ),
-            )
-
-    deadline = time.monotonic() + settings.total_request_deadline_seconds
-    attempts: list[str] = []
-    attempted_statuses: list[int] = []
-    skipped_only = True
-    fallback_used = False
-    last_provider_name = first_provider_name
-    last_was_timeout = False
-    attempt_num = 0
-
-    for candidate in candidates:
-        provider = candidate.provider
-        resolved_model = candidate.model
-        adapter: ProviderAdapter = request.app.state.adapters[provider.name]
-
-        if provider.name in chaos_fail_providers:
-            # Per-request chaos hook: works on real providers, skips cache, never trips shared CB.
-            attempts.append(f"{provider.name}:chaos_fail")
-            attempted_statuses.append(503)
-            fallback_used = True
-            last_provider_name = provider.name
-            _log_attempt(
-                trace_id,
-                team_id,
-                provider.name,
-                resolved_model,
-                attempt_num,
-                "chaos",
-                "chaos_fail",
-                0,
-                "untouched",
-            )
-            continue
-
-        remaining = deadline - time.monotonic()
-        if remaining <= 0.1:
-            last_was_timeout = True
-            attempts.append(f"{provider.name}:deadline")
-            break
-
-        decision = await cb.allow_request(provider.name)
-        if decision in ("cb_open", "cb_probe_busy", "cooldown"):
-            attempts.append(f"{provider.name}:{decision}")
-            fallback_used = True
-            _log_attempt(
-                trace_id,
-                team_id,
-                provider.name,
-                resolved_model,
-                attempt_num,
-                "skip",
-                decision,
-                0,
-                decision,
-            )
-            continue
-
-        skipped_only = False
-        is_probe = decision == "probe"
-        last_provider_name = provider.name
-        max_retries = 0 if is_probe else max(0, settings.max_retries_per_provider)
-
-        for retry_idx in range(max_retries + 1):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.1:
-                last_was_timeout = True
-                attempts.append(f"{provider.name}:deadline")
-                break
-
-            attempt_num += 1
-            attempt_timeout = min(settings.provider_request_timeout_seconds, remaining)
-            t0 = time.monotonic()
-
-            if not is_stream:
-                result = await adapter.chat_completion(
-                    payload=payload,
-                    resolved_model=resolved_model,
-                    passthrough_headers=passthrough_headers,
-                    request_timeout_seconds=attempt_timeout,
+                    hit.status,
                 )
-                latency_ms = int((time.monotonic() - t0) * 1000)
-                status_kind = classify_status(result.status_code)
-
-                if status_kind == "ok":
-                    cb_state = await cb.record_success(provider.name, is_probe=is_probe)
-                    attempts.append(f"{provider.name}:{result.status_code}")
-                    used_fallback = fallback_used or (provider.name != first_provider_name)
-                    prompt_tokens = 0
-                    billable_output_tokens = 0
-                    cost_inr = Decimal("0")
-                    response_body = result.body
-                    guardrail_hdr = "OFF"
-                    extra_redacted_counts: dict[str, int] | None = None
-                    if isinstance(result.body, dict):
-                        usage_dict = result.body.get("usage")
-                        prompt_tokens, billable_output_tokens, cost_inr = await _record_usage_ledger(
-                            request.app.state.db_pool,
-                            request.app.state.usd_to_inr_rate,
-                            trace_id,
-                            team_id,
-                            provider.name,
-                            resolved_model,
-                            usage_dict,
-                            release_reserve_inr=reserved_inr if reservation_active else Decimal("0"),
-                        )
-                        reservation_active = False
-                        if guardrail_active:
-                            verdict = await safe_check_non_stream(
-                                request.app.state.moderation,
-                                result.body,
-                                mode=guardrail_mode,
-                                blocked_output_topics=team.blocked_output_topics,
-                                redact_output_secrets=team.redact_output_secrets,
-                                fail_mode=request.app.state.output_guardrail_fail_mode,
-                                trace_id=trace_id,
-                                team_id=team_id,
-                            )
-                            guardrail_hdr = verdict.header_value
-                            if verdict.action == "error_closed":
-                                _log_attempt(
-                                    trace_id,
-                                    team_id,
-                                    provider.name,
-                                    resolved_model,
-                                    attempt_num,
-                                    503,
-                                    "moderation_error",
-                                    latency_ms,
-                                    cb_state,
-                                )
-                                await tracer.emit_trace(
-                                    trace_id=trace_id,
-                                    team_id=team_id,
-                                    status_code=503,
-                                    outcome="moderation_error",
-                                    requested_model=requested_model,
-                                    provider=provider.name,
-                                    model_id=resolved_model,
-                                    cache_status=cache_status,
-                                    fallback_used=used_fallback,
-                                    attempts=",".join(attempts),
-                                    is_stream=False,
-                                    latency_ms=int((time.monotonic() - req_start) * 1000),
-                                    prompt_tokens=prompt_tokens,
-                                    billable_output_tokens=billable_output_tokens,
-                                    cost_inr=cost_inr,
-                                    error_code="moderation_unavailable",
-                                    raw_prompt=raw_prompt_text,
-                                    extra_redacted_counts=input_redacted_counts or None,
-                                )
-                                return _with_headers(
-                                    openai_error(
-                                        status_code=503,
-                                        message="Output moderation service unavailable.",
-                                        error_type="server_error",
-                                        code="moderation_unavailable",
-                                    ),
-                                    _tomato_headers(
-                                        trace_id,
-                                        provider.name,
-                                        fallback=used_fallback,
-                                        attempts=attempts,
-                                        cache_status=cache_status,
-                                        guardrail_status="BLOCKED",
-                                    ),
-                                )
-                            if verdict.action == "block":
-                                _log_attempt(
-                                    trace_id,
-                                    team_id,
-                                    provider.name,
-                                    resolved_model,
-                                    attempt_num,
-                                    422,
-                                    "output_blocked",
-                                    latency_ms,
-                                    cb_state,
-                                )
-                                await tracer.emit_trace(
-                                    trace_id=trace_id,
-                                    team_id=team_id,
-                                    status_code=422,
-                                    outcome="output_blocked",
-                                    requested_model=requested_model,
-                                    provider=provider.name,
-                                    model_id=resolved_model,
-                                    cache_status=cache_status,
-                                    fallback_used=used_fallback,
-                                    attempts=",".join(attempts),
-                                    is_stream=False,
-                                    latency_ms=int((time.monotonic() - req_start) * 1000),
-                                    prompt_tokens=prompt_tokens,
-                                    billable_output_tokens=billable_output_tokens,
-                                    cost_inr=cost_inr,
-                                    error_code="output_policy_violation",
-                                    raw_prompt=raw_prompt_text,
-                                    raw_response="[BLOCKED_BY_OUTPUT_GUARDRAIL]",
-                                    extra_redacted_counts=merge_redaction_counts(
-                                        input_redacted_counts,
-                                        verdict.redacted_counts or {},
-                                    )
-                                    or None,
-                                )
-                                return _with_headers(
-                                    openai_error(
-                                        status_code=422,
-                                        message="Response blocked by team output policy.",
-                                        error_type="invalid_request_error",
-                                        code="output_policy_violation",
-                                    ),
-                                    _tomato_headers(
-                                        trace_id,
-                                        provider.name,
-                                        fallback=used_fallback,
-                                        attempts=attempts,
-                                        cache_status=cache_status,
-                                        guardrail_status="BLOCKED",
-                                    ),
-                                )
-                            if verdict.action == "redact" and verdict.redacted_body is not None:
-                                response_body = verdict.redacted_body
-                                extra_redacted_counts = verdict.redacted_counts
-                        elif settings.cache_enabled and not effective_cache_bypass and cache_eligible and not used_fallback:
-                            await cache.store(
-                                team_id=team_id,
-                                scope_hash=scope_hash,
-                                cache_key=cache_key,
-                                messages=payload.get("messages"),
-                                response_body=result.body,
-                                provider=provider.name,
-                                model_id=resolved_model,
-                                prompt_tokens=prompt_tokens,
-                                billable_output_tokens=billable_output_tokens,
-                            )
-                    _log_attempt(
+                await tracer.emit_trace(
+                    trace_id=trace_id,
+                    team_id=team_id,
+                    status_code=200,
+                    outcome="cache_hit_semantic" if hit.status == "HIT_SEMANTIC" else "cache_hit",
+                    requested_model=requested_model,
+                    provider=hit.provider,
+                    model_id=hit.model_id,
+                    cache_status=hit.status,
+                    fallback_used=False,
+                    attempts="cache",
+                    is_stream=False,
+                    latency_ms=int((time.monotonic() - req_start) * 1000),
+                    raw_prompt=raw_prompt_text,
+                    raw_response=extract_response_text(hit.response_body),
+                )
+                return _with_headers(
+                    JSONResponse(status_code=200, content=hit.response_body),
+                    _tomato_headers(
                         trace_id,
-                        team_id,
-                        provider.name,
-                        resolved_model,
-                        attempt_num,
-                        result.status_code,
-                        "ok",
-                        latency_ms,
-                        cb_state,
-                    )
-                    if reservation_active:
-                        await _release_reservation(request.app.state.db_pool, team_id, reserved_inr)
-                        reservation_active = False
-                    await tracer.emit_trace(
-                        trace_id=trace_id,
-                        team_id=team_id,
-                        status_code=result.status_code,
-                        outcome="ok",
-                        requested_model=requested_model,
-                        provider=provider.name,
-                        model_id=resolved_model,
-                        cache_status=cache_status,
-                        fallback_used=used_fallback,
-                        attempts=",".join(attempts),
-                        is_stream=False,
-                        latency_ms=int((time.monotonic() - req_start) * 1000),
-                        prompt_tokens=prompt_tokens,
-                        billable_output_tokens=billable_output_tokens,
-                        cost_inr=cost_inr,
-                        raw_prompt=raw_prompt_text,
-                        raw_response=extract_response_text(response_body),
-                        extra_redacted_counts=merge_redaction_counts(
-                            input_redacted_counts,
-                            extra_redacted_counts or {},
-                        )
-                        or None,
-                    )
-                    resp_headers = {
-                        **_tomato_headers(
-                            trace_id,
-                            provider.name,
-                            fallback=used_fallback,
-                            attempts=attempts,
-                            cache_status=cache_status,
-                            guardrail_status=guardrail_hdr,
-                        ),
-                        **result.headers,
-                    }
-                    return _with_headers(JSONResponse(status_code=result.status_code, content=response_body), resp_headers)
+                        hit.provider,
+                        fallback=False,
+                        attempts=["cache"],
+                        cache_status=hit.status,
+                        guardrail_status="OFF",
+                    ),
+                )
 
-                if status_kind == "client_error":
-                    # Non-retryable client error: never retry, never fall back, never trip CB.
-                    if is_probe:
-                        await cb.release_probe(provider.name)
-                    if reservation_active:
-                        await _release_reservation(request.app.state.db_pool, team_id, reserved_inr)
-                        reservation_active = False
-                    cb_state = await cb.get_state(provider.name)
-                    attempts.append(f"{provider.name}:{result.status_code}")
-                    _log_attempt(
-                        trace_id,
-                        team_id,
-                        provider.name,
-                        resolved_model,
-                        attempt_num,
-                        result.status_code,
-                        "client_error",
-                        latency_ms,
-                        cb_state,
-                    )
-                    await tracer.emit_trace(
-                        trace_id=trace_id,
-                        team_id=team_id,
-                        status_code=result.status_code,
-                        outcome="client_error",
-                        requested_model=requested_model,
-                        provider=provider.name,
-                        model_id=resolved_model,
-                        cache_status=cache_status,
-                        fallback_used=False,
-                        attempts=",".join(attempts),
-                        is_stream=False,
-                        latency_ms=int((time.monotonic() - req_start) * 1000),
-                        error_code=result.error_code,
-                        raw_prompt=raw_prompt_text,
-                        extra_redacted_counts=input_redacted_counts or None,
-                    )
-                    resp_headers = _tomato_headers(trace_id, provider.name, fallback=False, attempts=attempts)
-                    return _with_headers(
-                        openai_error(
-                            status_code=result.status_code,
-                            message=result.error_message or "Request rejected by upstream provider.",
-                            error_type=result.error_type or "invalid_request_error",
-                            param=result.error_param,
-                            code=result.error_code,
-                        ),
-                        resp_headers,
-                    )
+        deadline = time.monotonic() + settings.total_request_deadline_seconds
+        attempts: list[str] = []
+        attempted_statuses: list[int] = []
+        skipped_only = True
+        fallback_used = False
+        last_provider_name = first_provider_name
+        last_was_timeout = False
+        attempt_num = 0
 
-                if status_kind == "rate_limit":
-                    cooldown_s = await cb.record_rate_limit(
-                        provider.name,
-                        result.retry_after,
-                        is_probe=is_probe,
-                    )
-                    cb_state = await cb.get_state(provider.name)
-                    attempts.append(f"{provider.name}:429")
-                    attempted_statuses.append(429)
-                    last_was_timeout = False
-                    fallback_used = True
-                    _log_attempt(
-                        trace_id,
-                        team_id,
-                        provider.name,
-                        resolved_model,
-                        attempt_num,
-                        429,
-                        f"cooldown_{cooldown_s}s",
-                        latency_ms,
-                        cb_state,
-                    )
-                    break  # 0 retries on 429; immediately fall back.
+        for candidate in candidates:
+            provider = candidate.provider
+            resolved_model = candidate.model
+            adapter: ProviderAdapter = request.app.state.adapters[provider.name]
 
-                # Transient failure
-                cb_state, _ = await cb.record_failure(provider.name, is_probe=is_probe)
-                is_timeout = result.error_code == "upstream_timeout" or result.status_code == 504
-                last_was_timeout = is_timeout
-                outcome = "timeout" if is_timeout else str(result.status_code)
-                attempts.append(f"{provider.name}:{outcome}")
-                attempted_statuses.append(result.status_code)
+            if provider.name in chaos_fail_providers:
+                # Per-request chaos hook: works on real providers, skips cache, never trips shared CB.
+                attempts.append(f"{provider.name}:chaos_fail")
+                attempted_statuses.append(503)
+                fallback_used = True
+                last_provider_name = provider.name
                 _log_attempt(
                     trace_id,
                     team_id,
                     provider.name,
                     resolved_model,
                     attempt_num,
-                    result.status_code,
-                    outcome,
-                    latency_ms,
-                    cb_state,
+                    "chaos",
+                    "chaos_fail",
+                    0,
+                    "untouched",
                 )
-                if not is_probe and retry_idx < max_retries:
-                    backoff = compute_backoff_seconds(settings.retry_base_backoff_ms, retry_idx)
-                    if (deadline - time.monotonic()) >= backoff + 0.25:
-                        await asyncio.sleep(backoff)
-                        continue
-                fallback_used = True
+                continue
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.1:
+                last_was_timeout = True
+                attempts.append(f"{provider.name}:deadline")
                 break
 
-            # --- Streaming path: peek first SSE chunk before committing ---
-            usage_sink: dict[str, Any] = {}
-            error_result, sse_iter, close_upstream = await adapter.open_stream(
-                payload=payload,
-                resolved_model=resolved_model,
-                passthrough_headers=passthrough_headers,
-                request_timeout_seconds=attempt_timeout,
-                stream_read_timeout_seconds=settings.provider_stream_read_timeout_seconds,
-                usage_sink=usage_sink,
-            )
-            if error_result is not None or sse_iter is None or close_upstream is None:
-                latency_ms = int((time.monotonic() - t0) * 1000)
-                status_code = error_result.status_code if error_result else 502
-                status_kind = classify_status(status_code)
+            decision = await cb.allow_request(provider.name)
+            if decision in ("cb_open", "cb_probe_busy", "cooldown"):
+                attempts.append(f"{provider.name}:{decision}")
+                fallback_used = True
+                _log_attempt(
+                    trace_id,
+                    team_id,
+                    provider.name,
+                    resolved_model,
+                    attempt_num,
+                    "skip",
+                    decision,
+                    0,
+                    decision,
+                )
+                continue
 
-                if status_kind == "client_error":
-                    if is_probe:
-                        await cb.release_probe(provider.name)
-                    if reservation_active:
-                        await _release_reservation(request.app.state.db_pool, team_id, reserved_inr)
-                        reservation_active = False
-                    cb_state = await cb.get_state(provider.name)
-                    attempts.append(f"{provider.name}:{status_code}")
+            skipped_only = False
+            is_probe = decision == "probe"
+            last_provider_name = provider.name
+            max_retries = 0 if is_probe else max(0, settings.max_retries_per_provider)
+
+            for retry_idx in range(max_retries + 1):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.1:
+                    last_was_timeout = True
+                    attempts.append(f"{provider.name}:deadline")
+                    break
+
+                attempt_num += 1
+                attempt_timeout = min(settings.provider_request_timeout_seconds, remaining)
+                t0 = time.monotonic()
+
+                if not is_stream:
+                    result = await adapter.chat_completion(
+                        payload=payload,
+                        resolved_model=resolved_model,
+                        passthrough_headers=passthrough_headers,
+                        request_timeout_seconds=attempt_timeout,
+                    )
+                    latency_ms = int((time.monotonic() - t0) * 1000)
+                    status_kind = classify_status(result.status_code)
+
+                    if status_kind == "ok":
+                        cb_state = await cb.record_success(provider.name, is_probe=is_probe)
+                        attempts.append(f"{provider.name}:{result.status_code}")
+                        used_fallback = fallback_used or (provider.name != first_provider_name)
+                        prompt_tokens = 0
+                        billable_output_tokens = 0
+                        cost_inr = Decimal("0")
+                        response_body = result.body
+                        guardrail_hdr = "OFF"
+                        extra_redacted_counts: dict[str, int] | None = None
+                        if isinstance(result.body, dict):
+                            usage_dict = result.body.get("usage")
+                            prompt_tokens, billable_output_tokens, cost_inr = await _record_usage_ledger(
+                                request.app.state.db_pool,
+                                request.app.state.usd_to_inr_rate,
+                                trace_id,
+                                team_id,
+                                provider.name,
+                                resolved_model,
+                                usage_dict,
+                                release_reserve_inr=reserved_inr if not reservation_closed else Decimal("0"),
+                                release_reserve_tokens=reserved_tokens if not reservation_closed else 0,
+                            )
+                            reservation_closed = True
+                            if guardrail_active:
+                                verdict = await safe_check_non_stream(
+                                    request.app.state.moderation,
+                                    result.body,
+                                    mode=guardrail_mode,
+                                    blocked_output_topics=team.blocked_output_topics,
+                                    redact_output_secrets=team.redact_output_secrets,
+                                    fail_mode=request.app.state.output_guardrail_fail_mode,
+                                    trace_id=trace_id,
+                                    team_id=team_id,
+                                )
+                                guardrail_hdr = verdict.header_value
+                                if verdict.action == "error_closed":
+                                    _log_attempt(
+                                        trace_id,
+                                        team_id,
+                                        provider.name,
+                                        resolved_model,
+                                        attempt_num,
+                                        503,
+                                        "moderation_error",
+                                        latency_ms,
+                                        cb_state,
+                                    )
+                                    await tracer.emit_trace(
+                                        trace_id=trace_id,
+                                        team_id=team_id,
+                                        status_code=503,
+                                        outcome="moderation_error",
+                                        requested_model=requested_model,
+                                        provider=provider.name,
+                                        model_id=resolved_model,
+                                        cache_status=cache_status,
+                                        fallback_used=used_fallback,
+                                        attempts=",".join(attempts),
+                                        is_stream=False,
+                                        latency_ms=int((time.monotonic() - req_start) * 1000),
+                                        prompt_tokens=prompt_tokens,
+                                        billable_output_tokens=billable_output_tokens,
+                                        cost_inr=cost_inr,
+                                        error_code="moderation_unavailable",
+                                        raw_prompt=raw_prompt_text,
+                                        extra_redacted_counts=input_redacted_counts or None,
+                                    )
+                                    return _with_headers(
+                                        openai_error(
+                                            status_code=503,
+                                            message="Output moderation service unavailable.",
+                                            error_type="server_error",
+                                            code="moderation_unavailable",
+                                        ),
+                                        _tomato_headers(
+                                            trace_id,
+                                            provider.name,
+                                            fallback=used_fallback,
+                                            attempts=attempts,
+                                            cache_status=cache_status,
+                                            guardrail_status="BLOCKED",
+                                        ),
+                                    )
+                                if verdict.action == "block":
+                                    _log_attempt(
+                                        trace_id,
+                                        team_id,
+                                        provider.name,
+                                        resolved_model,
+                                        attempt_num,
+                                        422,
+                                        "output_blocked",
+                                        latency_ms,
+                                        cb_state,
+                                    )
+                                    await tracer.emit_trace(
+                                        trace_id=trace_id,
+                                        team_id=team_id,
+                                        status_code=422,
+                                        outcome="output_blocked",
+                                        requested_model=requested_model,
+                                        provider=provider.name,
+                                        model_id=resolved_model,
+                                        cache_status=cache_status,
+                                        fallback_used=used_fallback,
+                                        attempts=",".join(attempts),
+                                        is_stream=False,
+                                        latency_ms=int((time.monotonic() - req_start) * 1000),
+                                        prompt_tokens=prompt_tokens,
+                                        billable_output_tokens=billable_output_tokens,
+                                        cost_inr=cost_inr,
+                                        error_code="output_policy_violation",
+                                        raw_prompt=raw_prompt_text,
+                                        raw_response="[BLOCKED_BY_OUTPUT_GUARDRAIL]",
+                                        extra_redacted_counts=merge_redaction_counts(
+                                            input_redacted_counts,
+                                            verdict.redacted_counts or {},
+                                        )
+                                        or None,
+                                    )
+                                    return _with_headers(
+                                        openai_error(
+                                            status_code=422,
+                                            message="Response blocked by team output policy.",
+                                            error_type="invalid_request_error",
+                                            code="output_policy_violation",
+                                        ),
+                                        _tomato_headers(
+                                            trace_id,
+                                            provider.name,
+                                            fallback=used_fallback,
+                                            attempts=attempts,
+                                            cache_status=cache_status,
+                                            guardrail_status="BLOCKED",
+                                        ),
+                                    )
+                                if verdict.action == "redact" and verdict.redacted_body is not None:
+                                    response_body = verdict.redacted_body
+                                    extra_redacted_counts = verdict.redacted_counts
+                            elif settings.cache_enabled and not effective_cache_bypass and cache_eligible and not used_fallback:
+                                await cache.store(
+                                    team_id=team_id,
+                                    scope_hash=scope_hash,
+                                    cache_key=cache_key,
+                                    messages=payload.get("messages"),
+                                    response_body=result.body,
+                                    provider=provider.name,
+                                    model_id=resolved_model,
+                                    prompt_tokens=prompt_tokens,
+                                    billable_output_tokens=billable_output_tokens,
+                                )
+                        _log_attempt(
+                            trace_id,
+                            team_id,
+                            provider.name,
+                            resolved_model,
+                            attempt_num,
+                            result.status_code,
+                            "ok",
+                            latency_ms,
+                            cb_state,
+                        )
+                        await _release_once()
+                        await tracer.emit_trace(
+                            trace_id=trace_id,
+                            team_id=team_id,
+                            status_code=result.status_code,
+                            outcome="ok",
+                            requested_model=requested_model,
+                            provider=provider.name,
+                            model_id=resolved_model,
+                            cache_status=cache_status,
+                            fallback_used=used_fallback,
+                            attempts=",".join(attempts),
+                            is_stream=False,
+                            latency_ms=int((time.monotonic() - req_start) * 1000),
+                            prompt_tokens=prompt_tokens,
+                            billable_output_tokens=billable_output_tokens,
+                            cost_inr=cost_inr,
+                            raw_prompt=raw_prompt_text,
+                            raw_response=extract_response_text(response_body),
+                            extra_redacted_counts=merge_redaction_counts(
+                                input_redacted_counts,
+                                extra_redacted_counts or {},
+                            )
+                            or None,
+                        )
+                        resp_headers = {
+                            **_tomato_headers(
+                                trace_id,
+                                provider.name,
+                                fallback=used_fallback,
+                                attempts=attempts,
+                                cache_status=cache_status,
+                                guardrail_status=guardrail_hdr,
+                            ),
+                            **result.headers,
+                        }
+                        return _with_headers(JSONResponse(status_code=result.status_code, content=response_body), resp_headers)
+
+                    if status_kind == "client_error":
+                        # Non-retryable client error: never retry, never fall back, never trip CB.
+                        if is_probe:
+                            await cb.release_probe(provider.name)
+                        await _release_once()
+                        cb_state = await cb.get_state(provider.name)
+                        attempts.append(f"{provider.name}:{result.status_code}")
+                        _log_attempt(
+                            trace_id,
+                            team_id,
+                            provider.name,
+                            resolved_model,
+                            attempt_num,
+                            result.status_code,
+                            "client_error",
+                            latency_ms,
+                            cb_state,
+                        )
+                        await tracer.emit_trace(
+                            trace_id=trace_id,
+                            team_id=team_id,
+                            status_code=result.status_code,
+                            outcome="client_error",
+                            requested_model=requested_model,
+                            provider=provider.name,
+                            model_id=resolved_model,
+                            cache_status=cache_status,
+                            fallback_used=False,
+                            attempts=",".join(attempts),
+                            is_stream=False,
+                            latency_ms=int((time.monotonic() - req_start) * 1000),
+                            error_code=result.error_code,
+                            raw_prompt=raw_prompt_text,
+                            extra_redacted_counts=input_redacted_counts or None,
+                        )
+                        resp_headers = _tomato_headers(trace_id, provider.name, fallback=False, attempts=attempts)
+                        return _with_headers(
+                            openai_error(
+                                status_code=result.status_code,
+                                message=result.error_message or "Request rejected by upstream provider.",
+                                error_type=result.error_type or "invalid_request_error",
+                                param=result.error_param,
+                                code=result.error_code,
+                            ),
+                            resp_headers,
+                        )
+
+                    if status_kind == "rate_limit":
+                        cooldown_s = await cb.record_rate_limit(
+                            provider.name,
+                            result.retry_after,
+                            is_probe=is_probe,
+                        )
+                        cb_state = await cb.get_state(provider.name)
+                        attempts.append(f"{provider.name}:429")
+                        attempted_statuses.append(429)
+                        last_was_timeout = False
+                        fallback_used = True
+                        _log_attempt(
+                            trace_id,
+                            team_id,
+                            provider.name,
+                            resolved_model,
+                            attempt_num,
+                            429,
+                            f"cooldown_{cooldown_s}s",
+                            latency_ms,
+                            cb_state,
+                        )
+                        break  # 0 retries on 429; immediately fall back.
+
+                    # Transient failure
+                    cb_state, _ = await cb.record_failure(provider.name, is_probe=is_probe)
+                    is_timeout = result.error_code == "upstream_timeout" or result.status_code == 504
+                    last_was_timeout = is_timeout
+                    outcome = "timeout" if is_timeout else str(result.status_code)
+                    attempts.append(f"{provider.name}:{outcome}")
+                    attempted_statuses.append(result.status_code)
+                    _log_attempt(
+                        trace_id,
+                        team_id,
+                        provider.name,
+                        resolved_model,
+                        attempt_num,
+                        result.status_code,
+                        outcome,
+                        latency_ms,
+                        cb_state,
+                    )
+                    if not is_probe and retry_idx < max_retries:
+                        backoff = compute_backoff_seconds(settings.retry_base_backoff_ms, retry_idx)
+                        if (deadline - time.monotonic()) >= backoff + 0.25:
+                            await asyncio.sleep(backoff)
+                            continue
+                    fallback_used = True
+                    break
+
+                # --- Streaming path: peek first SSE chunk before committing ---
+                usage_sink: dict[str, Any] = {}
+                error_result, sse_iter, close_upstream = await adapter.open_stream(
+                    payload=payload,
+                    resolved_model=resolved_model,
+                    passthrough_headers=passthrough_headers,
+                    request_timeout_seconds=attempt_timeout,
+                    stream_read_timeout_seconds=settings.provider_stream_read_timeout_seconds,
+                    usage_sink=usage_sink,
+                )
+                if error_result is not None or sse_iter is None or close_upstream is None:
+                    latency_ms = int((time.monotonic() - t0) * 1000)
+                    status_code = error_result.status_code if error_result else 502
+                    status_kind = classify_status(status_code)
+
+                    if status_kind == "client_error":
+                        if is_probe:
+                            await cb.release_probe(provider.name)
+                        await _release_once()
+                        cb_state = await cb.get_state(provider.name)
+                        attempts.append(f"{provider.name}:{status_code}")
+                        _log_attempt(
+                            trace_id,
+                            team_id,
+                            provider.name,
+                            resolved_model,
+                            attempt_num,
+                            status_code,
+                            "client_error",
+                            latency_ms,
+                            cb_state,
+                        )
+                        await tracer.emit_trace(
+                            trace_id=trace_id,
+                            team_id=team_id,
+                            status_code=status_code,
+                            outcome="client_error",
+                            requested_model=requested_model,
+                            provider=provider.name,
+                            model_id=resolved_model,
+                            cache_status=cache_status,
+                            fallback_used=False,
+                            attempts=",".join(attempts),
+                            is_stream=True,
+                            latency_ms=int((time.monotonic() - req_start) * 1000),
+                            error_code=error_result.error_code if error_result else None,
+                            raw_prompt=raw_prompt_text,
+                            extra_redacted_counts=input_redacted_counts or None,
+                        )
+                        resp_headers = _tomato_headers(trace_id, provider.name, fallback=False, attempts=attempts)
+                        return _with_headers(
+                            openai_error(
+                                status_code=status_code,
+                                message=(error_result.error_message if error_result else None) or "Request rejected.",
+                                error_type=(error_result.error_type if error_result else None) or "invalid_request_error",
+                                param=error_result.error_param if error_result else None,
+                                code=error_result.error_code if error_result else None,
+                            ),
+                            resp_headers,
+                        )
+
+                    if status_kind == "rate_limit":
+                        cooldown_s = await cb.record_rate_limit(
+                            provider.name,
+                            error_result.retry_after if error_result else None,
+                            is_probe=is_probe,
+                        )
+                        cb_state = await cb.get_state(provider.name)
+                        attempts.append(f"{provider.name}:429")
+                        attempted_statuses.append(429)
+                        last_was_timeout = False
+                        fallback_used = True
+                        _log_attempt(
+                            trace_id,
+                            team_id,
+                            provider.name,
+                            resolved_model,
+                            attempt_num,
+                            429,
+                            f"cooldown_{cooldown_s}s",
+                            latency_ms,
+                            cb_state,
+                        )
+                        break
+
+                    cb_state, _ = await cb.record_failure(provider.name, is_probe=is_probe)
+                    is_timeout = (error_result is not None and error_result.error_code == "upstream_timeout") or status_code == 504
+                    last_was_timeout = is_timeout
+                    outcome = "timeout" if is_timeout else str(status_code)
+                    attempts.append(f"{provider.name}:{outcome}")
+                    attempted_statuses.append(status_code)
                     _log_attempt(
                         trace_id,
                         team_id,
@@ -1372,432 +1556,368 @@ async def chat_completions(request: Request):
                         resolved_model,
                         attempt_num,
                         status_code,
-                        "client_error",
+                        outcome,
                         latency_ms,
                         cb_state,
                     )
-                    await tracer.emit_trace(
-                        trace_id=trace_id,
-                        team_id=team_id,
-                        status_code=status_code,
-                        outcome="client_error",
-                        requested_model=requested_model,
-                        provider=provider.name,
-                        model_id=resolved_model,
-                        cache_status=cache_status,
-                        fallback_used=False,
-                        attempts=",".join(attempts),
-                        is_stream=True,
-                        latency_ms=int((time.monotonic() - req_start) * 1000),
-                        error_code=error_result.error_code if error_result else None,
-                        raw_prompt=raw_prompt_text,
-                        extra_redacted_counts=input_redacted_counts or None,
-                    )
-                    resp_headers = _tomato_headers(trace_id, provider.name, fallback=False, attempts=attempts)
-                    return _with_headers(
-                        openai_error(
-                            status_code=status_code,
-                            message=(error_result.error_message if error_result else None) or "Request rejected.",
-                            error_type=(error_result.error_type if error_result else None) or "invalid_request_error",
-                            param=error_result.error_param if error_result else None,
-                            code=error_result.error_code if error_result else None,
-                        ),
-                        resp_headers,
-                    )
-
-                if status_kind == "rate_limit":
-                    cooldown_s = await cb.record_rate_limit(
-                        provider.name,
-                        error_result.retry_after if error_result else None,
-                        is_probe=is_probe,
-                    )
-                    cb_state = await cb.get_state(provider.name)
-                    attempts.append(f"{provider.name}:429")
-                    attempted_statuses.append(429)
-                    last_was_timeout = False
+                    if not is_probe and retry_idx < max_retries:
+                        backoff = compute_backoff_seconds(settings.retry_base_backoff_ms, retry_idx)
+                        if (deadline - time.monotonic()) >= backoff + 0.25:
+                            await asyncio.sleep(backoff)
+                            continue
                     fallback_used = True
+                    break
+
+                # Peek the first chunk under the remaining TTFB budget.
+                peek_budget = max(0.1, min(settings.provider_request_timeout_seconds, deadline - time.monotonic()))
+                try:
+                    first_chunk = await asyncio.wait_for(sse_iter.__anext__(), timeout=peek_budget)
+                except (asyncio.TimeoutError, StopAsyncIteration) as exc:
+                    await close_upstream()
+                    latency_ms = int((time.monotonic() - t0) * 1000)
+                    cb_state, _ = await cb.record_failure(provider.name, is_probe=is_probe)
+                    is_timeout = isinstance(exc, asyncio.TimeoutError)
+                    last_was_timeout = is_timeout
+                    outcome = "timeout" if is_timeout else "drop_before_first"
+                    attempts.append(f"{provider.name}:{outcome}")
+                    attempted_statuses.append(504 if is_timeout else 502)
                     _log_attempt(
                         trace_id,
                         team_id,
                         provider.name,
                         resolved_model,
                         attempt_num,
-                        429,
-                        f"cooldown_{cooldown_s}s",
+                        504 if is_timeout else 502,
+                        outcome,
                         latency_ms,
                         cb_state,
                     )
+                    if not is_probe and retry_idx < max_retries:
+                        backoff = compute_backoff_seconds(settings.retry_base_backoff_ms, retry_idx)
+                        if (deadline - time.monotonic()) >= backoff + 0.25:
+                            await asyncio.sleep(backoff)
+                            continue
+                    fallback_used = True
                     break
 
-                cb_state, _ = await cb.record_failure(provider.name, is_probe=is_probe)
-                is_timeout = (error_result is not None and error_result.error_code == "upstream_timeout") or status_code == 504
-                last_was_timeout = is_timeout
-                outcome = "timeout" if is_timeout else str(status_code)
-                attempts.append(f"{provider.name}:{outcome}")
-                attempted_statuses.append(status_code)
-                _log_attempt(
-                    trace_id,
-                    team_id,
-                    provider.name,
-                    resolved_model,
-                    attempt_num,
-                    status_code,
-                    outcome,
-                    latency_ms,
-                    cb_state,
-                )
-                if not is_probe and retry_idx < max_retries:
-                    backoff = compute_backoff_seconds(settings.retry_base_backoff_ms, retry_idx)
-                    if (deadline - time.monotonic()) >= backoff + 0.25:
-                        await asyncio.sleep(backoff)
-                        continue
-                fallback_used = True
-                break
-
-            # Peek the first chunk under the remaining TTFB budget.
-            peek_budget = max(0.1, min(settings.provider_request_timeout_seconds, deadline - time.monotonic()))
-            try:
-                first_chunk = await asyncio.wait_for(sse_iter.__anext__(), timeout=peek_budget)
-            except (asyncio.TimeoutError, StopAsyncIteration) as exc:
-                await close_upstream()
-                latency_ms = int((time.monotonic() - t0) * 1000)
-                cb_state, _ = await cb.record_failure(provider.name, is_probe=is_probe)
-                is_timeout = isinstance(exc, asyncio.TimeoutError)
-                last_was_timeout = is_timeout
-                outcome = "timeout" if is_timeout else "drop_before_first"
-                attempts.append(f"{provider.name}:{outcome}")
-                attempted_statuses.append(504 if is_timeout else 502)
-                _log_attempt(
-                    trace_id,
-                    team_id,
-                    provider.name,
-                    resolved_model,
-                    attempt_num,
-                    504 if is_timeout else 502,
-                    outcome,
-                    latency_ms,
-                    cb_state,
-                )
-                if not is_probe and retry_idx < max_retries:
-                    backoff = compute_backoff_seconds(settings.retry_base_backoff_ms, retry_idx)
-                    if (deadline - time.monotonic()) >= backoff + 0.25:
-                        await asyncio.sleep(backoff)
-                        continue
-                fallback_used = True
-                break
-
-            first_err_code = _extract_sse_error_code(first_chunk)
-            if first_err_code in _STREAM_ERROR_CODES:
-                await close_upstream()
-                latency_ms = int((time.monotonic() - t0) * 1000)
-                cb_state, _ = await cb.record_failure(provider.name, is_probe=is_probe)
-                last_was_timeout = False
-                attempts.append(f"{provider.name}:drop_before_first")
-                attempted_statuses.append(502)
-                _log_attempt(
-                    trace_id,
-                    team_id,
-                    provider.name,
-                    resolved_model,
-                    attempt_num,
-                    502,
-                    "drop_before_first",
-                    latency_ms,
-                    cb_state,
-                )
-                if not is_probe and retry_idx < max_retries:
-                    backoff = compute_backoff_seconds(settings.retry_base_backoff_ms, retry_idx)
-                    if (deadline - time.monotonic()) >= backoff + 0.25:
-                        await asyncio.sleep(backoff)
-                        continue
-                fallback_used = True
-                break
-
-            # Valid first chunk received — commit to this provider!
-            latency_ms = int((time.monotonic() - t0) * 1000)
-            cb_state = await cb.record_success(provider.name, is_probe=is_probe)
-            attempts.append(f"{provider.name}:200")
-            used_fallback = fallback_used or (provider.name != first_provider_name)
-            _log_attempt(
-                trace_id,
-                team_id,
-                provider.name,
-                resolved_model,
-                attempt_num,
-                200,
-                "stream_commit",
-                latency_ms,
-                cb_state,
-            )
-
-            stream_state: dict[str, Any] = {
-                "outcome": "stream_ok",
-                "error_code": None,
-                "preview_parts": [],
-                "preview_len": 0,
-                "blocked": False,
-                "content_tail": "",
-                "tool_tail": "",
-            }
-            stream_tail_size = (
-                rolling_window_tail_size(team.blocked_output_topics) if guardrail_active else 0
-            )
-            _output_block_sse = (
-                b'data: {"error":{"message":"Response blocked by team output policy.",'
-                b'"type":"invalid_request_error","param":null,"code":"output_policy_violation"}}\n\n'
-            )
-
-            async def _check_stream_guardrail(chunk_bytes: bytes) -> bool:
-                if not guardrail_active:
-                    return False
-                delta_c = _extract_sse_delta_text(chunk_bytes)
-                delta_t = _extract_sse_delta_tool_args(chunk_bytes)
-                if not delta_c and not delta_t:
-                    return False
-                try:
-                    if delta_c:
-                        win_c = stream_state["content_tail"] + delta_c
-                        if await request.app.state.moderation.check_stream_window(
-                            win_c,
-                            blocked_output_topics=team.blocked_output_topics,
-                            redact_output_secrets=team.redact_output_secrets,
-                        ):
-                            return True
-                        stream_state["content_tail"] = win_c[-stream_tail_size:]
-                    if delta_t:
-                        win_t = stream_state["tool_tail"] + delta_t
-                        if await request.app.state.moderation.check_stream_window(
-                            win_t,
-                            blocked_output_topics=team.blocked_output_topics,
-                            redact_output_secrets=team.redact_output_secrets,
-                        ):
-                            return True
-                        stream_state["tool_tail"] = win_t[-stream_tail_size:]
-                except Exception as exc:
-                    logger.warning(
-                        "moderation.stream_error trace_id=%s team_id=%s fail_mode=%s error_type=%s",
+                first_err_code = _extract_sse_error_code(first_chunk)
+                if first_err_code in _STREAM_ERROR_CODES:
+                    await close_upstream()
+                    latency_ms = int((time.monotonic() - t0) * 1000)
+                    cb_state, _ = await cb.record_failure(provider.name, is_probe=is_probe)
+                    last_was_timeout = False
+                    attempts.append(f"{provider.name}:drop_before_first")
+                    attempted_statuses.append(502)
+                    _log_attempt(
                         trace_id,
                         team_id,
-                        request.app.state.output_guardrail_fail_mode,
-                        exc.__class__.__name__,
+                        provider.name,
+                        resolved_model,
+                        attempt_num,
+                        502,
+                        "drop_before_first",
+                        latency_ms,
+                        cb_state,
                     )
-                    if request.app.state.output_guardrail_fail_mode == "closed":
-                        return True
-                return False
+                    if not is_probe and retry_idx < max_retries:
+                        backoff = compute_backoff_seconds(settings.retry_base_backoff_ms, retry_idx)
+                        if (deadline - time.monotonic()) >= backoff + 0.25:
+                            await asyncio.sleep(backoff)
+                            continue
+                    fallback_used = True
+                    break
 
-            def _append_stream_preview(chunk_bytes: bytes) -> None:
-                if not settings.traces_enabled or not settings.traces_include_previews:
-                    return
-                if stream_state["preview_len"] >= _STREAM_PREVIEW_BUFFER_MAX:
-                    return
-                delta = _extract_sse_delta_text(chunk_bytes)
-                if not delta:
-                    return
-                remaining_buf = _STREAM_PREVIEW_BUFFER_MAX - stream_state["preview_len"]
-                piece = delta[:remaining_buf]
-                stream_state["preview_parts"].append(piece)
-                stream_state["preview_len"] += len(piece)
-
-            recorded_usage = False
-            stream_reserve_inr = reserved_inr if reservation_active else Decimal("0")
-            reservation_active = False
-
-            async def settle_stream_once(
-                sink=usage_sink,
-                prov_name: str = provider.name,
-                mod_id: str = resolved_model,
-                used_fb: bool = used_fallback,
-                attempts_str: str = ",".join(attempts),
-                c_status: str = cache_status,
-                reserve_amt: Decimal = stream_reserve_inr,
-            ) -> None:
-                nonlocal recorded_usage
-                if recorded_usage:
-                    return
-                recorded_usage = True
-                p_tok, o_tok, c_inr = await _record_usage_ledger(
-                    request.app.state.db_pool,
-                    request.app.state.usd_to_inr_rate,
+                # Valid first chunk received — commit to this provider!
+                latency_ms = int((time.monotonic() - t0) * 1000)
+                cb_state = await cb.record_success(provider.name, is_probe=is_probe)
+                attempts.append(f"{provider.name}:200")
+                used_fallback = fallback_used or (provider.name != first_provider_name)
+                _log_attempt(
                     trace_id,
                     team_id,
-                    prov_name,
-                    mod_id,
-                    sink.get("usage"),
-                    release_reserve_inr=reserve_amt,
-                )
-                stream_preview = (
-                    "[BLOCKED_BY_OUTPUT_GUARDRAIL]"
-                    if stream_state["blocked"]
-                    else "".join(stream_state["preview_parts"])
-                    if stream_state["preview_parts"]
-                    else None
-                )
-                await tracer.emit_trace(
-                    trace_id=trace_id,
-                    team_id=team_id,
-                    status_code=200,
-                    outcome=stream_state["outcome"],
-                    requested_model=requested_model,
-                    provider=prov_name,
-                    model_id=mod_id,
-                    cache_status=c_status,
-                    fallback_used=used_fb,
-                    attempts=attempts_str,
-                    is_stream=True,
-                    latency_ms=int((time.monotonic() - req_start) * 1000),
-                    prompt_tokens=p_tok,
-                    billable_output_tokens=o_tok,
-                    cost_inr=c_inr,
-                    error_code=stream_state["error_code"],
-                    raw_prompt=raw_prompt_text,
-                    raw_response=stream_preview,
-                    extra_redacted_counts=input_redacted_counts or None,
+                    provider.name,
+                    resolved_model,
+                    attempt_num,
+                    200,
+                    "stream_commit",
+                    latency_ms,
+                    cb_state,
                 )
 
-            async def stream_with_disconnect_guard(
-                initial_chunk: bytes = first_chunk,
-                iterator=sse_iter,
-                closer=close_upstream,
-                prov_name: str = provider.name,
-            ):
-                try:
-                    if await _check_stream_guardrail(initial_chunk):
-                        stream_state["outcome"] = "output_blocked"
-                        stream_state["error_code"] = "output_policy_violation"
-                        stream_state["blocked"] = True
-                        yield _output_block_sse
+                stream_state: dict[str, Any] = {
+                    "outcome": "stream_ok",
+                    "error_code": None,
+                    "preview_parts": [],
+                    "preview_len": 0,
+                    "blocked": False,
+                    "content_tail": "",
+                    "tool_tail": "",
+                }
+                stream_tail_size = (
+                    rolling_window_tail_size(team.blocked_output_topics) if guardrail_active else 0
+                )
+                _output_block_sse = (
+                    b'data: {"error":{"message":"Response blocked by team output policy.",'
+                    b'"type":"invalid_request_error","param":null,"code":"output_policy_violation"}}\n\n'
+                )
+
+                async def _check_stream_guardrail(chunk_bytes: bytes) -> bool:
+                    if not guardrail_active:
+                        return False
+                    delta_c = _extract_sse_delta_text(chunk_bytes)
+                    delta_t = _extract_sse_delta_tool_args(chunk_bytes)
+                    if not delta_c and not delta_t:
+                        return False
+                    try:
+                        if delta_c:
+                            win_c = stream_state["content_tail"] + delta_c
+                            if await request.app.state.moderation.check_stream_window(
+                                win_c,
+                                blocked_output_topics=team.blocked_output_topics,
+                                redact_output_secrets=team.redact_output_secrets,
+                            ):
+                                return True
+                            stream_state["content_tail"] = win_c[-stream_tail_size:]
+                        if delta_t:
+                            win_t = stream_state["tool_tail"] + delta_t
+                            if await request.app.state.moderation.check_stream_window(
+                                win_t,
+                                blocked_output_topics=team.blocked_output_topics,
+                                redact_output_secrets=team.redact_output_secrets,
+                            ):
+                                return True
+                            stream_state["tool_tail"] = win_t[-stream_tail_size:]
+                    except Exception as exc:
+                        logger.warning(
+                            "moderation.stream_error trace_id=%s team_id=%s fail_mode=%s error_type=%s",
+                            trace_id,
+                            team_id,
+                            request.app.state.output_guardrail_fail_mode,
+                            exc.__class__.__name__,
+                        )
+                        if request.app.state.output_guardrail_fail_mode == "closed":
+                            return True
+                    return False
+
+                def _append_stream_preview(chunk_bytes: bytes) -> None:
+                    if not settings.traces_enabled or not settings.traces_include_previews:
                         return
-                    if initial_chunk.strip() == b"data: [DONE]":
-                        await settle_stream_once()
-                    _append_stream_preview(initial_chunk)
-                    yield initial_chunk
-                    async for chunk in iterator:
-                        if await request.is_disconnected():
-                            # Client-initiated disconnect is NOT a provider failure.
-                            stream_state["outcome"] = "stream_disconnected"
-                            logger.info(
-                                "chat.completions stream_disconnected trace_id=%s provider=%s",
-                                trace_id,
-                                prov_name,
-                            )
-                            break
-                        err_code = _extract_sse_error_code(chunk)
-                        if err_code in _STREAM_ERROR_CODES:
-                            stream_state["outcome"] = "stream_interrupted"
-                            stream_state["error_code"] = err_code
-                            await cb.record_failure(prov_name, is_probe=False)
-                            yield chunk
-                            break
-                        if await _check_stream_guardrail(chunk):
+                    if stream_state["preview_len"] >= _STREAM_PREVIEW_BUFFER_MAX:
+                        return
+                    delta = _extract_sse_delta_text(chunk_bytes)
+                    if not delta:
+                        return
+                    remaining_buf = _STREAM_PREVIEW_BUFFER_MAX - stream_state["preview_len"]
+                    piece = delta[:remaining_buf]
+                    stream_state["preview_parts"].append(piece)
+                    stream_state["preview_len"] += len(piece)
+
+                recorded_usage = False
+                stream_reserve_inr = reserved_inr if not reservation_closed else Decimal("0")
+                stream_reserve_tokens = reserved_tokens if not reservation_closed else 0
+                reservation_closed = True
+
+                async def settle_stream_once(
+                    sink=usage_sink,
+                    prov_name: str = provider.name,
+                    mod_id: str = resolved_model,
+                    used_fb: bool = used_fallback,
+                    attempts_str: str = ",".join(attempts),
+                    c_status: str = cache_status,
+                    reserve_amt: Decimal = stream_reserve_inr,
+                    reserve_toks: int = stream_reserve_tokens,
+                ) -> None:
+                    nonlocal recorded_usage
+                    if recorded_usage:
+                        return
+                    recorded_usage = True
+                    p_tok, o_tok, c_inr = await _record_usage_ledger(
+                        request.app.state.db_pool,
+                        request.app.state.usd_to_inr_rate,
+                        trace_id,
+                        team_id,
+                        prov_name,
+                        mod_id,
+                        sink.get("usage"),
+                        release_reserve_inr=reserve_amt,
+                        release_reserve_tokens=reserve_toks,
+                    )
+                    stream_preview = (
+                        "[BLOCKED_BY_OUTPUT_GUARDRAIL]"
+                        if stream_state["blocked"]
+                        else "".join(stream_state["preview_parts"])
+                        if stream_state["preview_parts"]
+                        else None
+                    )
+                    await tracer.emit_trace(
+                        trace_id=trace_id,
+                        team_id=team_id,
+                        status_code=200,
+                        outcome=stream_state["outcome"],
+                        requested_model=requested_model,
+                        provider=prov_name,
+                        model_id=mod_id,
+                        cache_status=c_status,
+                        fallback_used=used_fb,
+                        attempts=attempts_str,
+                        is_stream=True,
+                        latency_ms=int((time.monotonic() - req_start) * 1000),
+                        prompt_tokens=p_tok,
+                        billable_output_tokens=o_tok,
+                        cost_inr=c_inr,
+                        error_code=stream_state["error_code"],
+                        raw_prompt=raw_prompt_text,
+                        raw_response=stream_preview,
+                        extra_redacted_counts=input_redacted_counts or None,
+                    )
+
+                async def stream_with_disconnect_guard(
+                    initial_chunk: bytes = first_chunk,
+                    iterator=sse_iter,
+                    closer=close_upstream,
+                    prov_name: str = provider.name,
+                ):
+                    try:
+                        if await _check_stream_guardrail(initial_chunk):
                             stream_state["outcome"] = "output_blocked"
                             stream_state["error_code"] = "output_policy_violation"
                             stream_state["blocked"] = True
                             yield _output_block_sse
-                            break
-                        if chunk.strip() == b"data: [DONE]":
-                            # Settle real usage and release reservation BEFORE the response finishes.
+                            return
+                        if initial_chunk.strip() == b"data: [DONE]":
                             await settle_stream_once()
-                        _append_stream_preview(chunk)
-                        yield chunk
-                except (asyncio.CancelledError, GeneratorExit):
-                    stream_state["outcome"] = "stream_disconnected"
-                    logger.info(
-                        "chat.completions stream_cancelled trace_id=%s provider=%s",
+                        _append_stream_preview(initial_chunk)
+                        yield initial_chunk
+                        async for chunk in iterator:
+                            if await request.is_disconnected():
+                                # Client-initiated disconnect is NOT a provider failure.
+                                stream_state["outcome"] = "stream_disconnected"
+                                logger.info(
+                                    "chat.completions stream_disconnected trace_id=%s provider=%s",
+                                    trace_id,
+                                    prov_name,
+                                )
+                                break
+                            err_code = _extract_sse_error_code(chunk)
+                            if err_code in _STREAM_ERROR_CODES:
+                                stream_state["outcome"] = "stream_interrupted"
+                                stream_state["error_code"] = err_code
+                                await cb.record_failure(prov_name, is_probe=False)
+                                yield chunk
+                                break
+                            if await _check_stream_guardrail(chunk):
+                                stream_state["outcome"] = "output_blocked"
+                                stream_state["error_code"] = "output_policy_violation"
+                                stream_state["blocked"] = True
+                                yield _output_block_sse
+                                break
+                            if chunk.strip() == b"data: [DONE]":
+                                # Settle real usage and release reservation BEFORE the response finishes.
+                                await settle_stream_once()
+                            _append_stream_preview(chunk)
+                            yield chunk
+                    except (asyncio.CancelledError, GeneratorExit):
+                        stream_state["outcome"] = "stream_disconnected"
+                        logger.info(
+                            "chat.completions stream_cancelled trace_id=%s provider=%s",
+                            trace_id,
+                            prov_name,
+                        )
+                        raise
+                    finally:
+                        await closer()
+
+                async def finalize_stream(closer=close_upstream) -> None:
+                    try:
+                        await closer()
+                    finally:
+                        await settle_stream_once()
+
+                stream_headers = {
+                    **_tomato_headers(
                         trace_id,
-                        prov_name,
-                    )
-                    raise
-                finally:
-                    await closer()
+                        provider.name,
+                        fallback=used_fallback,
+                        attempts=attempts,
+                        cache_status=cache_status,
+                        guardrail_status="STREAM_ACTIVE" if guardrail_active else "OFF",
+                    ),
+                    "Cache-Control": "no-cache",
+                    "X-Accel-Buffering": "no",
+                }
+                return StreamingResponse(
+                    stream_with_disconnect_guard(),
+                    media_type="text/event-stream",
+                    headers=stream_headers,
+                    background=BackgroundTask(finalize_stream),
+                )
 
-            async def finalize_stream(closer=close_upstream) -> None:
-                try:
-                    await closer()
-                finally:
-                    await settle_stream_once()
+        # All candidates failed or were skipped.
+        await _release_once()
+        if skipped_only:
+            final_status = 503
+            final_type = "server_error"
+            final_code = "providers_unavailable"
+            final_msg = "All upstream providers are currently unavailable (circuit open or cooling down)."
+        elif last_was_timeout:
+            final_status = 504
+            final_type = "server_error"
+            final_code = "upstream_timeout"
+            final_msg = "All upstream providers timed out before the request deadline."
+        elif attempted_statuses and all(s == 429 for s in attempted_statuses):
+            final_status = 429
+            final_type = "rate_limit_error"
+            final_code = "rate_limit_exceeded"
+            final_msg = "All upstream providers are rate limited."
+        else:
+            final_status = 502
+            final_type = "server_error"
+            final_code = "upstream_error"
+            final_msg = "All upstream providers failed to complete the request."
 
-            stream_headers = {
-                **_tomato_headers(
-                    trace_id,
-                    provider.name,
-                    fallback=used_fallback,
-                    attempts=attempts,
-                    cache_status=cache_status,
-                    guardrail_status="STREAM_ACTIVE" if guardrail_active else "OFF",
-                ),
-                "Cache-Control": "no-cache",
-                "X-Accel-Buffering": "no",
-            }
-            return StreamingResponse(
-                stream_with_disconnect_guard(),
-                media_type="text/event-stream",
-                headers=stream_headers,
-                background=BackgroundTask(finalize_stream),
-            )
-
-    # All candidates failed or were skipped.
-    if reservation_active:
-        await _release_reservation(request.app.state.db_pool, team_id, reserved_inr)
-        reservation_active = False
-    if skipped_only:
-        final_status = 503
-        final_type = "server_error"
-        final_code = "providers_unavailable"
-        final_msg = "All upstream providers are currently unavailable (circuit open or cooling down)."
-    elif last_was_timeout:
-        final_status = 504
-        final_type = "server_error"
-        final_code = "upstream_timeout"
-        final_msg = "All upstream providers timed out before the request deadline."
-    elif attempted_statuses and all(s == 429 for s in attempted_statuses):
-        final_status = 429
-        final_type = "rate_limit_error"
-        final_code = "rate_limit_exceeded"
-        final_msg = "All upstream providers are rate limited."
-    else:
-        final_status = 502
-        final_type = "server_error"
-        final_code = "upstream_error"
-        final_msg = "All upstream providers failed to complete the request."
-
-    final_outcome = (
-        "providers_unavailable"
-        if skipped_only
-        else "timeout"
-        if last_was_timeout
-        else "rate_limited"
-        if attempted_statuses and all(s == 429 for s in attempted_statuses)
-        else "upstream_error"
-    )
-    await tracer.emit_trace(
-        trace_id=trace_id,
-        team_id=team_id,
-        status_code=final_status,
-        outcome=final_outcome,
-        requested_model=requested_model,
-        provider=last_provider_name,
-        cache_status=cache_status,
-        fallback_used=fallback_used and len(candidates) > 1,
-        attempts=",".join(attempts),
-        is_stream=is_stream,
-        latency_ms=int((time.monotonic() - req_start) * 1000),
-        error_code=final_code,
-        raw_prompt=raw_prompt_text,
-        extra_redacted_counts=input_redacted_counts or None,
-    )
-
-    resp_headers = _tomato_headers(
-        trace_id,
-        last_provider_name,
-        fallback=fallback_used and len(candidates) > 1,
-        attempts=attempts,
-    )
-    return _with_headers(
-        openai_error(
+        final_outcome = (
+            "providers_unavailable"
+            if skipped_only
+            else "timeout"
+            if last_was_timeout
+            else "rate_limited"
+            if attempted_statuses and all(s == 429 for s in attempted_statuses)
+            else "upstream_error"
+        )
+        await tracer.emit_trace(
+            trace_id=trace_id,
+            team_id=team_id,
             status_code=final_status,
-            message=final_msg,
-            error_type=final_type,
-            code=final_code,
-        ),
-        resp_headers,
-    )
+            outcome=final_outcome,
+            requested_model=requested_model,
+            provider=last_provider_name,
+            cache_status=cache_status,
+            fallback_used=fallback_used and len(candidates) > 1,
+            attempts=",".join(attempts),
+            is_stream=is_stream,
+            latency_ms=int((time.monotonic() - req_start) * 1000),
+            error_code=final_code,
+            raw_prompt=raw_prompt_text,
+            extra_redacted_counts=input_redacted_counts or None,
+        )
+
+        resp_headers = _tomato_headers(
+            trace_id,
+            last_provider_name,
+            fallback=fallback_used and len(candidates) > 1,
+            attempts=attempts,
+        )
+        return _with_headers(
+            openai_error(
+                status_code=final_status,
+                message=final_msg,
+                error_type=final_type,
+                code=final_code,
+            ),
+            resp_headers,
+        )
+
+    try:
+        return await _run_with_reservation()
+    finally:
+        await _release_once()

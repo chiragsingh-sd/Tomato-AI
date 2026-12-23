@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
 from decimal import Decimal
+import hmac
 import json
 import logging
 import time
@@ -23,11 +24,16 @@ logger = logging.getLogger("control_plane")
 class EvalTeamRequest(BaseModel):
     rpm: int | None = Field(default=None, ge=1, le=1_000_000)
     budget_inr: float | None = Field(default=None, ge=0, le=9_999_999_999.99, allow_inf_nan=False)
+    token_budget: int | None = Field(default=None, ge=0, le=1_000_000_000)
     blocked_topics: list[str] | None = None
     routing_policy: str | None = None
     output_guardrail_mode: Literal["off", "block", "redact"] = "off"
     blocked_output_topics: list[str] | None = None
     redact_output_secrets: bool = False
+
+
+class AdminKeyRequest(BaseModel):
+    label: str | None = Field(default=None, max_length=64)
 
 
 class PolicyCandidate(BaseModel):
@@ -52,6 +58,22 @@ def _sanitized_validation_response(exc: ValidationError) -> JSONResponse:
 def _require_eval_hooks(request: Request) -> None:
     if not request.app.state.settings.eval_hooks_enabled:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+
+
+def _require_admin_auth(request: Request) -> JSONResponse | None:
+    configured = request.app.state.settings.admin_api_key.strip()
+    if not configured:
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"detail": "Admin API is disabled.", "code": "admin_api_disabled"},
+        )
+    provided = (request.headers.get("x-admin-key") or "").strip()
+    if not provided or not hmac.compare_digest(provided, configured):
+        return JSONResponse(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            content={"detail": "Missing or invalid X-Admin-Key.", "code": "invalid_admin_key"},
+        )
+    return None
 
 
 @asynccontextmanager
@@ -123,6 +145,14 @@ async def create_eval_team(request: Request) -> JSONResponse:
                 "type": "less_than_equal",
             }
         )
+    if payload.token_budget is not None and payload.token_budget > settings.eval_team_max_token_budget:
+        cap_errors.append(
+            {
+                "loc": ["body", "token_budget"],
+                "msg": f"Input should be less than or equal to {settings.eval_team_max_token_budget}",
+                "type": "less_than_equal",
+            }
+        )
     if cap_errors:
         return JSONResponse(status_code=422, content={"detail": cap_errors})
 
@@ -170,6 +200,7 @@ async def create_eval_team(request: Request) -> JSONResponse:
                 INSERT INTO teams (
                     rpm,
                     budget_inr,
+                    token_budget,
                     blocked_topics,
                     routing_policy,
                     output_guardrail_mode,
@@ -177,11 +208,12 @@ async def create_eval_team(request: Request) -> JSONResponse:
                     redact_output_secrets,
                     is_eval
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, true)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, true)
                 RETURNING id
                 """,
                 effective_rpm,
                 effective_budget_inr,
+                payload.token_budget,
                 blocked_topics,
                 payload.routing_policy,
                 payload.output_guardrail_mode,
@@ -212,7 +244,7 @@ async def get_eval_team_usage(team_id: int, request: Request) -> JSONResponse:
     async with request.app.state.db_pool.acquire() as conn:
         team_row = await conn.fetchrow(
             """
-            SELECT id, rpm, budget_inr, spent_inr, blocked_topics
+            SELECT id, rpm, budget_inr, spent_inr, token_budget, tokens_used, tokens_reserved, blocked_topics
             FROM teams
             WHERE id = $1
             """,
@@ -254,6 +286,10 @@ async def get_eval_team_usage(team_id: int, request: Request) -> JSONResponse:
             "rpm": int(team_row["rpm"]) if team_row["rpm"] is not None else None,
             "budget_inr": str(team_row["budget_inr"]) if team_row["budget_inr"] is not None else None,
             "spent_inr": str(team_row["spent_inr"]),
+            "token_budget": int(team_row["token_budget"]) if team_row["token_budget"] is not None else None,
+            "tokens_used": int(team_row["tokens_used"]),
+            "tokens_reserved": int(team_row["tokens_reserved"]),
+            "total_tokens": int(agg["prompt_tokens"]) + int(agg["billable_output_tokens"]),
             "blocked_topics": list(team_row["blocked_topics"] or []),
             "ledger_count": int(agg["ledger_count"]),
             "prompt_tokens": int(agg["prompt_tokens"]),
@@ -276,6 +312,189 @@ async def get_eval_team_usage(team_id: int, request: Request) -> JSONResponse:
                 }
                 for r in recent_rows
             ],
+        }
+    )
+
+
+@app.get("/api/admin/teams/{team_id}/keys")
+async def admin_list_team_keys(team_id: int, request: Request) -> JSONResponse:
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+    async with request.app.state.db_pool.acquire() as conn:
+        exists = await conn.fetchval("SELECT 1 FROM teams WHERE id = $1", team_id)
+        if not exists:
+            return JSONResponse(status_code=404, content={"detail": "Team not found"})
+        rows = await conn.fetch(
+            """
+            SELECT id, team_id, label, key_prefix, created_at, revoked_at
+            FROM api_keys
+            WHERE team_id = $1
+            ORDER BY id ASC
+            """,
+            team_id,
+        )
+    return JSONResponse(
+        content={
+            "team_id": team_id,
+            "keys": [
+                {
+                    "id": int(r["id"]),
+                    "team_id": int(r["team_id"]),
+                    "label": r["label"],
+                    "key_prefix": r["key_prefix"],
+                    "created_at": r["created_at"].isoformat() if r["created_at"] else None,
+                    "revoked_at": r["revoked_at"].isoformat() if r["revoked_at"] else None,
+                    "active": r["revoked_at"] is None,
+                }
+                for r in rows
+            ],
+        }
+    )
+
+
+@app.post("/api/admin/teams/{team_id}/keys", status_code=status.HTTP_201_CREATED)
+async def admin_create_team_key(team_id: int, request: Request) -> JSONResponse:
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+    raw_body = await request.body()
+    if raw_body.strip():
+        try:
+            payload = AdminKeyRequest.model_validate_json(raw_body)
+        except ValidationError as exc:
+            return _sanitized_validation_response(exc)
+    else:
+        payload = AdminKeyRequest()
+
+    raw_key, key_prefix, key_hash = generate_api_key()
+    async with request.app.state.db_pool.acquire() as conn:
+        exists = await conn.fetchval("SELECT 1 FROM teams WHERE id = $1", team_id)
+        if not exists:
+            return JSONResponse(status_code=404, content={"detail": "Team not found"})
+        row = await conn.fetchrow(
+            """
+            INSERT INTO api_keys (team_id, label, key_prefix, key_hash)
+            VALUES ($1, $2, $3, $4)
+            RETURNING id, created_at
+            """,
+            team_id,
+            payload.label,
+            key_prefix,
+            key_hash,
+        )
+    logger.info("admin.key.created team_id=%s key_id=%s", team_id, int(row["id"]))
+    return JSONResponse(
+        status_code=status.HTTP_201_CREATED,
+        content={
+            "id": int(row["id"]),
+            "team_id": team_id,
+            "label": payload.label,
+            "key_prefix": key_prefix,
+            "api_key": raw_key,
+            "created_at": row["created_at"].isoformat() if row["created_at"] else None,
+        },
+    )
+
+
+@app.post("/api/admin/teams/{team_id}/keys/{key_id}/rotate", status_code=status.HTTP_201_CREATED)
+async def admin_rotate_team_key(team_id: int, key_id: int, request: Request) -> JSONResponse:
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+    raw_body = await request.body()
+    if raw_body.strip():
+        try:
+            payload = AdminKeyRequest.model_validate_json(raw_body)
+        except ValidationError as exc:
+            return _sanitized_validation_response(exc)
+        label_provided = "label" in payload.model_fields_set
+    else:
+        payload = AdminKeyRequest()
+        label_provided = False
+
+    raw_key, key_prefix, key_hash = generate_api_key()
+    async with request.app.state.db_pool.acquire() as conn:
+        async with conn.transaction():
+            target = await conn.fetchrow(
+                """
+                SELECT id, team_id, label, revoked_at
+                FROM api_keys
+                WHERE id = $1
+                FOR UPDATE
+                """,
+                key_id,
+            )
+            if target is None or int(target["team_id"]) != team_id:
+                return JSONResponse(status_code=404, content={"detail": "API key not found"})
+            if target["revoked_at"] is not None:
+                return JSONResponse(
+                    status_code=status.HTTP_409_CONFLICT,
+                    content={"detail": "API key is already revoked.", "code": "key_already_revoked"},
+                )
+            new_label = payload.label if label_provided else target["label"]
+            await conn.execute("UPDATE api_keys SET revoked_at = NOW() WHERE id = $1", key_id)
+            created = await conn.fetchrow(
+                """
+                INSERT INTO api_keys (team_id, label, key_prefix, key_hash)
+                VALUES ($1, $2, $3, $4)
+                RETURNING id, created_at
+                """,
+                team_id,
+                new_label,
+                key_prefix,
+                key_hash,
+            )
+    logger.info("admin.key.rotated team_id=%s old_key_id=%s new_key_id=%s", team_id, key_id, int(created["id"]))
+    return JSONResponse(
+        status_code=status.HTTP_201_CREATED,
+        content={
+            "id": int(created["id"]),
+            "team_id": team_id,
+            "label": new_label,
+            "key_prefix": key_prefix,
+            "api_key": raw_key,
+            "created_at": created["created_at"].isoformat() if created["created_at"] else None,
+            "revoked_key_id": key_id,
+        },
+    )
+
+
+@app.delete("/api/admin/teams/{team_id}/keys/{key_id}")
+async def admin_revoke_team_key(team_id: int, key_id: int, request: Request) -> JSONResponse:
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+    async with request.app.state.db_pool.acquire() as conn:
+        async with conn.transaction():
+            target = await conn.fetchrow(
+                """
+                SELECT id, team_id, revoked_at
+                FROM api_keys
+                WHERE id = $1
+                FOR UPDATE
+                """,
+                key_id,
+            )
+            if target is None or int(target["team_id"]) != team_id:
+                return JSONResponse(status_code=404, content={"detail": "API key not found"})
+            already_revoked = target["revoked_at"] is not None
+            revoked_at = await conn.fetchval(
+                """
+                UPDATE api_keys
+                SET revoked_at = COALESCE(revoked_at, NOW())
+                WHERE id = $1
+                RETURNING revoked_at
+                """,
+                key_id,
+            )
+    logger.info("admin.key.revoked team_id=%s key_id=%s already_revoked=%s", team_id, key_id, already_revoked)
+    return JSONResponse(
+        content={
+            "id": key_id,
+            "team_id": team_id,
+            "revoked_at": revoked_at.isoformat() if revoked_at else None,
+            "already_revoked": already_revoked,
         }
     )
 
