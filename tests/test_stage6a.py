@@ -83,7 +83,7 @@ def _seed_mock_prices():
     try:
         yield
     finally:
-        _psql("DELETE FROM provider_models WHERE provider IN ('mock-a', 'mock-b');")
+        _psql("DELETE FROM provider_models WHERE (provider = 'mock-a' AND model_id = 'mock-a-model') OR (provider = 'mock-b' AND model_id = 'mock-b-model');")
 
 
 def test_dataset_loader_validates_jsonl_and_required_fields(tmp_path: Path):

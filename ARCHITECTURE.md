@@ -1,6 +1,6 @@
 # Tomato AI Platform — Architecture
 
-Describes the **current implemented request, redaction, limits, INR + token budget reservation, cache, billing, output guardrails, async traces, resilience, and admin key lifecycle flow** (migrations `001`–`010`). Features still pending (Steps 3–9: built-in `cheapest`/`fastest`/`best_quality` policies, real embedding model, runtime cache hit-rate metric endpoint, JSON-schema validation/repair retry, prompt registry, observability dashboard, refund reference agent, load tests, and shadow traffic) are intentionally omitted here.
+Describes the **current implemented request, redaction, limits, INR + token budget reservation, cache, built-in routing policies, billing, output guardrails, async traces, resilience, and admin key lifecycle flow** (migrations `001`–`011`). Features still pending (Steps 4–9: real embedding model, runtime cache hit-rate metric endpoint, JSON-schema validation/repair retry, prompt registry, observability dashboard, refund reference agent, load tests, and shadow traffic) are intentionally omitted here.
 
 ## Request & Enforcement Flow
 
@@ -16,13 +16,17 @@ Describes the **current implemented request, redaction, limits, INR + token budg
      - Strictly scoped by `team_id`, `scope_hash` (resolved candidate chain + `requested_model` + generation params), `embedder_id`, and `expires_at > NOW()`.
      - Exact `cache_key` lookup first, then `pgvector` HNSW cosine similarity (`>= CACHE_SIMILARITY_THRESHOLD`) using pluggable `EmbeddingProvider` (default offline `LocalHashEmbedder(dim=64)` over all message roles including `system`; returns `None` for zero-norm inputs).
      - Honors `X-Tomato-Cache-Control: no-cache|no-store` (strict -> `400` on unknown values) and standard `Cache-Control` bypass tokens (`X-Tomato-Cache: BYPASS`). Fails open on cache errors.
-3. **Resilience, chaos, routing & provider quirks (`gateway/app/routing.py`, `gateway/app/resilience.py`, `gateway/app/adapters/openai_compat.py`):**
-   - Policy candidate chain, explicit model pinning, `X-Tomato-Allow-Fallback`, jittered backoff retries, total deadline, Redis circuit breaker (atomic `half_open` probe lock), separate `429` cooldown, and streaming pre-first-chunk fallback.
+3. **Resilience, built-in routing strategies, chaos & provider quirks (`migrations/011_routing_policies_and_trace_route.sql`, `gateway/app/routing.py`, `gateway/app/resilience.py`, `gateway/app/adapters/openai_compat.py`):**
+   - Built-in policies `cheapest`, `fastest`, and `best_quality` (with `"best quality"` / `"best-quality"` alias normalization) dynamically rank `enabled` `provider_models` rows matching required capabilities (`supports_stream`, `supports_tools`, `supports_json`), returning `400 no_capable_model` if none match:
+     * `cheapest`: sorts by `(blended_cost, output_usd_per_1m, latency_prior_ms, provider, model_id)` where `blended_cost = input_usd_per_1m + output_usd_per_1m`.
+     * `fastest`: sorts by `(effective_latency_ms, blended_cost, provider, model_id)` using Redis EWMA (`lat:ewma:{provider}:{model_id}`, `LATENCY_EWMA_ALPHA=0.3`, `LATENCY_EWMA_TTL_SECONDS=86400`) when `count >= FASTEST_MIN_SAMPLES` (`3`), failing open to `latency_prior_ms` on cold start or `RedisError`.
+     * `best_quality`: sorts by `(-quality_tier, blended_cost, latency_prior_ms, provider, model_id)`.
+   - Policy candidate chain, explicit model pinning, `X-Tomato-Allow-Fallback`, jittered backoff retries, total deadline, Redis circuit breaker (atomic `half_open` probe lock), and separate `429` cooldown.
    - `X-Tomato-Chaos: fail-provider=<name>` is always active (not gated by `ALLOW_MOCK_HEADERS`), applies to a single request, skips cache, runs before `cb.allow_request()` so it never trips the breaker or consumes a `half_open` probe, and appends other configured providers if all policy candidates are skipped and fallback is allowed.
    - `strip_tool_call_extra_content` (`groq`: `true`) strips `extra_content`/`thought_signature` on a shallow copy without mutating the request payload. `inject_missing_thought_signature` (`gemini`: `true`) injects `extra_content.google.thought_signature = "skip_thought_signature_validator"` only when missing/blank, never overwriting a real signature.
 4. **Billing & usage ledger (`migrations/004_usage_ledger.sql`, `shared/pricing.py`):** Injects upstream `stream_options.include_usage=true` (unless stripped), hides usage chunks from clients who didn't ask, persists deduped ledger rows (`UNIQUE (trace_id)`), increments `teams.spent_inr`, and releases `teams.reserved_inr` in the same DB transaction. Non-streaming settles before returning; streaming calls `settle_stream_once()` before yielding `data: [DONE]` with Starlette `BackgroundTask` as the idempotent safety net for disconnects/errors. Returns `(prompt_tokens, billable_output_tokens, cost_inr)` for trace reuse.
-5. **Async traces (`gateway/app/tracing.py`, `trace_worker/app/main.py`, `migrations/006_request_traces.sql`):**
-   - Gateway redacts previews before `XADD` into Redis Streams (`MAXLEN ~`) and merges `input_redacted_counts` + output redaction counts. Redact first, then truncate previews to `TRACES_PREVIEW_MAX_CHARS=240` (or `NULL` when `TRACES_INCLUDE_PREVIEWS=false`). Streaming buffers at most `2048` chars of text deltas.
+5. **Async traces (`gateway/app/tracing.py`, `trace_worker/app/main.py`, `migrations/006_request_traces.sql`, `migrations/011_routing_policies_and_trace_route.sql`):**
+   - Gateway redacts previews before `XADD` into Redis Streams (`MAXLEN ~`), includes `policy_name` on every trace (exposed via `GET /api/eval/traces`), and merges `input_redacted_counts` + output redaction counts. Redact first, then truncate previews to `TRACES_PREVIEW_MAX_CHARS=240` (or `NULL` when `TRACES_INCLUDE_PREVIEWS=false`). Streaming buffers at most `2048` chars of text deltas.
    - Dedicated `trace-worker` creates the consumer group at `id='0'`, drains pending entries on startup, periodically reclaims idle entries via `XAUTOCLAIM`, caps deliveries at `5` via `XPENDING`, recreates groups on `NOGROUP`, safely `XACK`s poison pills, and inserts idempotently with `ON CONFLICT (trace_id) DO NOTHING`.
    - Previews and raw messages are **never** logged to container logs.
 6. **Automated Eval Runner (`evals/runner.py`):**
@@ -69,3 +73,6 @@ Describes the **current implemented request, redaction, limits, INR + token budg
 | `CB_PROBE_TTL_SECONDS` | `15` | `5` |
 | `RATE_LIMIT_DEFAULT_COOLDOWN_SECONDS` | `10` | `10` |
 | `RATE_LIMIT_MAX_COOLDOWN_SECONDS` | `60` | `60` |
+| `LATENCY_EWMA_ALPHA` | `0.3` | `0.3` |
+| `FASTEST_MIN_SAMPLES` | `3` | `3` |
+| `LATENCY_EWMA_TTL_SECONDS` | `86400` | `86400` |

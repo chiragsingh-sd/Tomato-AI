@@ -22,6 +22,9 @@ class Settings(BaseSettings):
     cb_probe_ttl_seconds: int = 15
     rate_limit_default_cooldown_seconds: int = 10
     rate_limit_max_cooldown_seconds: int = 60
+    latency_ewma_alpha: float = 0.3
+    fastest_min_samples: int = 3
+    latency_ewma_ttl_seconds: int = 86400
     usd_to_inr_rate: str = "92.74"
     eval_daily_budget_cap_inr: float = 500.0
     cache_enabled: bool = True

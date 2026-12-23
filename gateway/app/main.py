@@ -43,17 +43,21 @@ from app.moderation import (
 )
 from app.resilience import (
     CircuitBreakerStore,
+    LatencyTracker,
     classify_status,
     compute_backoff_seconds,
 )
 from app.routing import (
     Candidate,
+    StrategyModelRow,
     build_candidate_chain,
     build_candidates_from_policy,
     default_chain,
     filter_passthrough_headers,
+    normalize_policy_name,
     parse_allow_fallback,
     parse_chaos_fail_providers,
+    rank_strategy_candidates,
 )
 from app.tracing import TraceEmitter
 from shared.keys import hash_api_key
@@ -239,6 +243,12 @@ async def lifespan(app: FastAPI):
         probe_ttl_seconds=settings.cb_probe_ttl_seconds,
         default_cooldown_seconds=settings.rate_limit_default_cooldown_seconds,
         max_cooldown_seconds=settings.rate_limit_max_cooldown_seconds,
+    )
+    app.state.latency_tracker = LatencyTracker(
+        redis=app.state.redis,
+        alpha=settings.latency_ewma_alpha,
+        min_samples=settings.fastest_min_samples,
+        ttl_seconds=settings.latency_ewma_ttl_seconds,
     )
 
     # One shared adapter (and underlying httpx.AsyncClient) per configured provider.
@@ -635,9 +645,36 @@ async def _record_usage_ledger(
 async def _lookup_policy(request: Request, policy_name: str):
     async with request.app.state.db_pool.acquire() as conn:
         return await conn.fetchrow(
-            "SELECT name, candidates FROM routing_policies WHERE name = $1",
+            "SELECT name, strategy, candidates FROM routing_policies WHERE name = $1",
             policy_name,
         )
+
+
+async def _load_strategy_models(db_pool) -> list[StrategyModelRow]:
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT provider, model_id, supports_stream, supports_tools, supports_json,
+                   input_usd_per_1m, output_usd_per_1m, enabled, quality_tier, latency_prior_ms
+            FROM provider_models
+            WHERE enabled = true
+            """
+        )
+    return [
+        StrategyModelRow(
+            provider=str(r["provider"]),
+            model_id=str(r["model_id"]),
+            supports_stream=bool(r["supports_stream"]),
+            supports_tools=bool(r["supports_tools"]),
+            supports_json=bool(r["supports_json"]),
+            input_usd_per_1m=Decimal(str(r["input_usd_per_1m"])),
+            output_usd_per_1m=Decimal(str(r["output_usd_per_1m"])),
+            enabled=bool(r["enabled"]),
+            quality_tier=int(r["quality_tier"]),
+            latency_prior_ms=int(r["latency_prior_ms"]),
+        )
+        for r in rows
+    ]
 
 
 def _log_attempt(
@@ -784,6 +821,12 @@ async def chat_completions(request: Request):
 
     raw_prompt_text = extract_prompt_text(payload.get("messages"))
     req_model_for_trace = raw_model if raw_model else "auto"
+    header_policy_raw = request.headers.get("x-tomato-policy")
+    resolved_policy_name = (
+        normalize_policy_name(header_policy_raw)
+        or normalize_policy_name(team_policy)
+        or "default"
+    )
 
     # Check order: RPM (per key) -> blocked_topics -> redact PII -> budget (before any upstream call).
     rate_limiter: RateLimiter = request.app.state.rate_limiter
@@ -796,6 +839,7 @@ async def chat_completions(request: Request):
             status_code=429,
             outcome="rpm_limited",
             requested_model=req_model_for_trace,
+            policy_name=resolved_policy_name,
             is_stream=raw_stream,
             latency_ms=int((time.monotonic() - req_start) * 1000),
             error_code="rate_limit_exceeded",
@@ -823,6 +867,7 @@ async def chat_completions(request: Request):
             status_code=400,
             outcome="blocked_topic",
             requested_model=req_model_for_trace,
+            policy_name=resolved_policy_name,
             is_stream=raw_stream,
             latency_ms=int((time.monotonic() - req_start) * 1000),
             error_code="content_policy_violation",
@@ -856,6 +901,7 @@ async def chat_completions(request: Request):
                 status_code=429,
                 outcome="eval_daily_cap_exceeded",
                 requested_model=req_model_for_trace,
+                policy_name=resolved_policy_name,
                 is_stream=raw_stream,
                 latency_ms=int((time.monotonic() - req_start) * 1000),
                 error_code="eval_daily_cap_exceeded",
@@ -883,6 +929,7 @@ async def chat_completions(request: Request):
             status_code=429,
             outcome="token_budget_exceeded",
             requested_model=req_model_for_trace,
+            policy_name=resolved_policy_name,
             is_stream=raw_stream,
             latency_ms=int((time.monotonic() - req_start) * 1000),
             error_code="token_budget_exceeded",
@@ -902,9 +949,14 @@ async def chat_completions(request: Request):
         )
 
     # Resolve routing policy directly from Postgres (no stale caching) and release immediately.
-    header_policy = request.headers.get("x-tomato-policy")
-    if header_policy is not None and header_policy.strip():
-        policy_name = header_policy.strip()
+    is_stream = raw_stream
+    needs_tools = bool(payload.get("tools")) or payload.get("tool_choice") is not None
+    resp_fmt = payload.get("response_format")
+    needs_json = isinstance(resp_fmt, dict) and resp_fmt.get("type") in ("json_object", "json_schema")
+
+    policy_row = None
+    if header_policy_raw is not None and header_policy_raw.strip():
+        policy_name = normalize_policy_name(header_policy_raw) or header_policy_raw.strip()
         policy_row = await _lookup_policy(request, policy_name)
         if policy_row is None:
             return _with_headers(
@@ -916,26 +968,62 @@ async def chat_completions(request: Request):
                 ),
                 _tomato_headers(trace_id),
             )
-        policy_candidates = build_candidates_from_policy(
-            policy_row["candidates"],
-            request.app.state.providers,
-            settings.default_provider,
-        )
     elif team_policy:
-        policy_row = await _lookup_policy(request, team_policy)
-        if policy_row is not None:
+        norm_team_policy = normalize_policy_name(team_policy) or team_policy
+        policy_row = await _lookup_policy(request, norm_team_policy)
+
+    if policy_row is not None:
+        resolved_policy_name = str(policy_row["name"])
+        strategy = str(policy_row["strategy"] or "manual")
+        if strategy in ("cheapest", "fastest", "best_quality"):
+            model_rows = await _load_strategy_models(request.app.state.db_pool)
+            latency_stats = None
+            if strategy == "fastest":
+                pairs = [(r.provider, r.model_id) for r in model_rows]
+                latency_stats = await request.app.state.latency_tracker.get_all(pairs)
+            policy_candidates = rank_strategy_candidates(
+                strategy=strategy,
+                model_rows=model_rows,
+                providers=request.app.state.providers,
+                latency_stats=latency_stats,
+                min_samples=settings.fastest_min_samples,
+                is_stream=is_stream,
+                needs_tools=needs_tools,
+                needs_json=needs_json,
+            )
+            if not policy_candidates:
+                await tracer.emit_trace(
+                    trace_id=trace_id,
+                    team_id=team_id,
+                    status_code=400,
+                    outcome="no_capable_model",
+                    requested_model=req_model_for_trace,
+                    policy_name=resolved_policy_name,
+                    is_stream=is_stream,
+                    latency_ms=int((time.monotonic() - req_start) * 1000),
+                    error_code="no_capable_model",
+                    raw_prompt=raw_prompt_text,
+                    extra_redacted_counts=input_redacted_counts or None,
+                )
+                return _with_headers(
+                    openai_error(
+                        400,
+                        f"No enabled model matches capabilities required for policy '{resolved_policy_name}'.",
+                        error_type="invalid_request_error",
+                        code="no_capable_model",
+                    ),
+                    _tomato_headers(trace_id),
+                )
+        else:
             policy_candidates = build_candidates_from_policy(
                 policy_row["candidates"],
                 request.app.state.providers,
                 settings.default_provider,
             )
-        else:
-            policy_candidates = default_chain(request.app.state.providers, settings.default_provider)
     else:
         policy_candidates = default_chain(request.app.state.providers, settings.default_provider)
 
     requested_model = raw_model if raw_model else "auto"
-    is_stream = raw_stream
     candidates = build_candidate_chain(
         requested_model=requested_model,
         policy_candidates=policy_candidates,
@@ -1005,6 +1093,7 @@ async def chat_completions(request: Request):
                 status_code=429,
                 outcome=err_code,
                 requested_model=requested_model,
+                policy_name=resolved_policy_name,
                 is_stream=is_stream,
                 latency_ms=int((time.monotonic() - req_start) * 1000),
                 error_code=err_code,
@@ -1056,6 +1145,7 @@ async def chat_completions(request: Request):
                     status_code=200,
                     outcome="cache_hit_semantic" if hit.status == "HIT_SEMANTIC" else "cache_hit",
                     requested_model=requested_model,
+                    policy_name=resolved_policy_name,
                     provider=hit.provider,
                     model_id=hit.model_id,
                     cache_status=hit.status,
@@ -1162,6 +1252,7 @@ async def chat_completions(request: Request):
 
                     if status_kind == "ok":
                         cb_state = await cb.record_success(provider.name, is_probe=is_probe)
+                        await request.app.state.latency_tracker.record(provider.name, resolved_model, latency_ms)
                         attempts.append(f"{provider.name}:{result.status_code}")
                         used_fallback = fallback_used or (provider.name != first_provider_name)
                         prompt_tokens = 0
@@ -1214,6 +1305,7 @@ async def chat_completions(request: Request):
                                         status_code=503,
                                         outcome="moderation_error",
                                         requested_model=requested_model,
+                                        policy_name=resolved_policy_name,
                                         provider=provider.name,
                                         model_id=resolved_model,
                                         cache_status=cache_status,
@@ -1262,6 +1354,7 @@ async def chat_completions(request: Request):
                                         status_code=422,
                                         outcome="output_blocked",
                                         requested_model=requested_model,
+                                        policy_name=resolved_policy_name,
                                         provider=provider.name,
                                         model_id=resolved_model,
                                         cache_status=cache_status,
@@ -1330,6 +1423,7 @@ async def chat_completions(request: Request):
                             status_code=result.status_code,
                             outcome="ok",
                             requested_model=requested_model,
+                            policy_name=resolved_policy_name,
                             provider=provider.name,
                             model_id=resolved_model,
                             cache_status=cache_status,
@@ -1385,6 +1479,7 @@ async def chat_completions(request: Request):
                             status_code=result.status_code,
                             outcome="client_error",
                             requested_model=requested_model,
+                            policy_name=resolved_policy_name,
                             provider=provider.name,
                             model_id=resolved_model,
                             cache_status=cache_status,
@@ -1496,6 +1591,7 @@ async def chat_completions(request: Request):
                             status_code=status_code,
                             outcome="client_error",
                             requested_model=requested_model,
+                            policy_name=resolved_policy_name,
                             provider=provider.name,
                             model_id=resolved_model,
                             cache_status=cache_status,
@@ -1630,6 +1726,7 @@ async def chat_completions(request: Request):
                 # Valid first chunk received — commit to this provider!
                 latency_ms = int((time.monotonic() - t0) * 1000)
                 cb_state = await cb.record_success(provider.name, is_probe=is_probe)
+                await request.app.state.latency_tracker.record(provider.name, resolved_model, latency_ms)
                 attempts.append(f"{provider.name}:200")
                 used_fallback = fallback_used or (provider.name != first_provider_name)
                 _log_attempt(
@@ -1755,6 +1852,7 @@ async def chat_completions(request: Request):
                         status_code=200,
                         outcome=stream_state["outcome"],
                         requested_model=requested_model,
+                        policy_name=resolved_policy_name,
                         provider=prov_name,
                         model_id=mod_id,
                         cache_status=c_status,
@@ -1890,6 +1988,7 @@ async def chat_completions(request: Request):
             status_code=final_status,
             outcome=final_outcome,
             requested_model=requested_model,
+            policy_name=resolved_policy_name,
             provider=last_provider_name,
             cache_status=cache_status,
             fallback_used=fallback_used and len(candidates) > 1,

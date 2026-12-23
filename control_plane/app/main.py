@@ -43,7 +43,8 @@ class PolicyCandidate(BaseModel):
 
 class EvalPolicyRequest(BaseModel):
     name: str = Field(min_length=1, max_length=64)
-    candidates: list[PolicyCandidate] = Field(min_length=1)
+    strategy: Literal["manual", "cheapest", "fastest", "best_quality"] = "manual"
+    candidates: list[PolicyCandidate] = Field(default_factory=list)
     description: str = ""
 
 
@@ -84,7 +85,7 @@ async def lifespan(app: FastAPI):
     app.state.db_pool = await create_pool(settings.database_url)
     app.state.redis = Redis.from_url(settings.redis_url, decode_responses=True)
     applied = await run_migrations(app.state.db_pool, settings.migrations_dir)
-    seeded = await seed_provider_models(app.state.db_pool)
+    seeded = await seed_provider_models(app.state.db_pool, providers=app.state.providers)
     logger.info(
         "control_plane started eval_hooks_enabled=%s providers=%s migrations_applied=%s models_seeded=%s",
         settings.eval_hooks_enabled,
@@ -108,6 +109,18 @@ async def health(request: Request) -> dict[str, str]:
     async with request.app.state.db_pool.acquire() as conn:
         await conn.fetchval("SELECT 1")
     return {"status": "ok", "service": "control-plane"}
+
+
+def _normalize_policy_name(raw_name: str | None) -> str | None:
+    if raw_name is None:
+        return None
+    stripped = raw_name.strip()
+    if not stripped:
+        return None
+    canonical = "_".join(stripped.lower().replace("-", " ").split())
+    if canonical in ("cheapest", "fastest", "best_quality"):
+        return canonical
+    return stripped
 
 
 @app.post("/api/eval/team", status_code=status.HTTP_200_OK)
@@ -162,6 +175,7 @@ async def create_eval_team(request: Request) -> JSONResponse:
         payload.blocked_output_topics if payload.blocked_output_topics is not None else []
     )
 
+    routing_policy_norm = _normalize_policy_name(payload.routing_policy)
     daily_cap = Decimal(str(settings.eval_daily_budget_cap_inr))
     async with request.app.state.db_pool.acquire() as conn:
         daily_spend = await conn.fetchval(
@@ -183,15 +197,15 @@ async def create_eval_team(request: Request) -> JSONResponse:
                 },
             )
 
-        if payload.routing_policy is not None:
+        if routing_policy_norm is not None:
             exists = await conn.fetchval(
                 "SELECT 1 FROM routing_policies WHERE name = $1",
-                payload.routing_policy,
+                routing_policy_norm,
             )
             if not exists:
                 return JSONResponse(
                     status_code=400,
-                    content={"detail": f"Unknown routing_policy '{payload.routing_policy}'."},
+                    content={"detail": f"Unknown routing_policy '{routing_policy_norm}'."},
                 )
 
         async with conn.transaction():
@@ -215,7 +229,7 @@ async def create_eval_team(request: Request) -> JSONResponse:
                 effective_budget_inr,
                 payload.token_budget,
                 blocked_topics,
-                payload.routing_policy,
+                routing_policy_norm,
                 payload.output_guardrail_mode,
                 blocked_output_topics,
                 payload.redact_output_secrets,
@@ -509,6 +523,20 @@ async def upsert_eval_policy(request: Request) -> JSONResponse:
     except ValidationError as exc:
         return _sanitized_validation_response(exc)
 
+    if payload.strategy == "manual" and len(payload.candidates) < 1:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "detail": [
+                    {
+                        "loc": ["body", "candidates"],
+                        "msg": "Manual routing policies require at least 1 candidate.",
+                        "type": "too_short",
+                    }
+                ]
+            },
+        )
+
     by_name = {p.name: p for p in request.app.state.providers}
     for cand in payload.candidates:
         provider = by_name.get(cand.provider)
@@ -529,22 +557,25 @@ async def upsert_eval_policy(request: Request) -> JSONResponse:
     async with request.app.state.db_pool.acquire() as conn:
         await conn.execute(
             """
-            INSERT INTO routing_policies (name, candidates, description, updated_at)
-            VALUES ($1, $2::jsonb, $3, NOW())
+            INSERT INTO routing_policies (name, strategy, candidates, description, updated_at)
+            VALUES ($1, $2, $3::jsonb, $4, NOW())
             ON CONFLICT (name) DO UPDATE SET
+                strategy    = EXCLUDED.strategy,
                 candidates  = EXCLUDED.candidates,
                 description = EXCLUDED.description,
                 updated_at  = NOW()
             """,
             payload.name,
+            payload.strategy,
             candidates_json,
             payload.description,
         )
 
-    logger.info("eval.policy.upserted name=%s candidates=%s", payload.name, len(payload.candidates))
+    logger.info("eval.policy.upserted name=%s strategy=%s candidates=%s", payload.name, payload.strategy, len(payload.candidates))
     return JSONResponse(
         content={
             "name": payload.name,
+            "strategy": payload.strategy,
             "candidates": [c.model_dump() for c in payload.candidates],
             "description": payload.description,
         }
@@ -605,6 +636,9 @@ async def reset_providers_health(request: Request) -> dict[str, str]:
         )
     if keys_to_delete:
         await redis.delete(*keys_to_delete)
+    ewma_keys = [k async for k in redis.scan_iter(match="lat:ewma:*")]
+    if ewma_keys:
+        await redis.delete(*ewma_keys)
     logger.info("eval.providers.health.reset count=%s", len(request.app.state.providers))
     return {"status": "ok"}
 
@@ -644,6 +678,7 @@ async def list_eval_traces(
             status_code,
             outcome,
             requested_model,
+            policy_name,
             provider,
             model_id,
             cache_status,
@@ -680,6 +715,7 @@ async def list_eval_traces(
                 "status_code": int(row["status_code"]),
                 "outcome": row["outcome"],
                 "requested_model": row["requested_model"],
+                "policy_name": row["policy_name"],
                 "provider": row["provider"],
                 "model_id": row["model_id"],
                 "cache_status": row["cache_status"],

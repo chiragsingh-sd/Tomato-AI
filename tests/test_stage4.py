@@ -139,7 +139,7 @@ def _mock_model_prices_and_reset_cb():
         yield
     finally:
         _psql(
-            "DELETE FROM provider_models WHERE provider IN ('mock-a', 'mock-b');"
+            "DELETE FROM provider_models WHERE (provider = 'mock-a' AND model_id = 'mock-a-model') OR (provider = 'mock-b' AND model_id = 'mock-b-model');"
         )
         _reset_health()
 

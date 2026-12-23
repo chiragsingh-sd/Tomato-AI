@@ -268,3 +268,81 @@ class CircuitBreakerStore:
             return state
         except RedisError:
             return "unknown"
+
+
+_EWMA_SCRIPT = """
+local prev = tonumber(redis.call('HGET', KEYS[1], 'ewma_ms') or '0')
+local cnt = tonumber(redis.call('HGET', KEYS[1], 'count') or '0')
+local sample = tonumber(ARGV[1])
+local alpha = tonumber(ARGV[2])
+local ttl = tonumber(ARGV[3])
+local next_ewma
+if cnt == 0 then
+  next_ewma = sample
+else
+  next_ewma = alpha * sample + (1.0 - alpha) * prev
+end
+local next_cnt = cnt + 1
+redis.call('HSET', KEYS[1], 'ewma_ms', tostring(next_ewma), 'count', tostring(next_cnt))
+redis.call('EXPIRE', KEYS[1], ttl)
+return {tostring(next_ewma), tostring(next_cnt)}
+"""
+
+
+class LatencyTracker:
+    """Fail-open Redis EWMA latency tracker per (provider, model_id)."""
+
+    def __init__(
+        self,
+        redis: Redis,
+        *,
+        alpha: float = 0.3,
+        min_samples: int = 3,
+        ttl_seconds: int = 86400,
+    ) -> None:
+        self._redis = redis
+        self._alpha = max(0.01, min(1.0, float(alpha)))
+        self._min_samples = max(1, int(min_samples))
+        self._ttl_seconds = max(60, int(ttl_seconds))
+
+    @staticmethod
+    def _key(provider: str, model_id: str) -> str:
+        return f"lat:ewma:{provider}:{model_id}"
+
+    async def record(self, provider: str, model_id: str, latency_ms: int) -> None:
+        sample = max(1.0, float(latency_ms))
+        try:
+            await self._redis.eval(
+                _EWMA_SCRIPT,
+                1,
+                self._key(provider, model_id),
+                str(sample),
+                str(self._alpha),
+                str(self._ttl_seconds),
+            )
+        except RedisError:
+            logger.warning("redis error in latency.record provider=%s model=%s", provider, model_id)
+
+    async def get_all(self, pairs: list[tuple[str, str]]) -> dict[tuple[str, str], tuple[float, int]]:
+        if not pairs:
+            return {}
+        try:
+            pipe = self._redis.pipeline(transaction=False)
+            for prov, mod in pairs:
+                pipe.hmget(self._key(prov, mod), "ewma_ms", "count")
+            raw_results = await pipe.execute()
+        except RedisError:
+            logger.warning("redis error in latency.get_all failing open")
+            return {}
+
+        out: dict[tuple[str, str], tuple[float, int]] = {}
+        for (prov, mod), vals in zip(pairs, raw_results):
+            if not vals or vals[0] is None or vals[1] is None:
+                continue
+            try:
+                ewma_raw = vals[0].decode("utf-8") if isinstance(vals[0], bytes) else str(vals[0])
+                cnt_raw = vals[1].decode("utf-8") if isinstance(vals[1], bytes) else str(vals[1])
+                out[(prov, mod)] = (float(ewma_raw), int(float(cnt_raw)))
+            except ValueError:
+                continue
+        return out

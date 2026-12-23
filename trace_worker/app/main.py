@@ -123,6 +123,7 @@ def parse_trace_event(fields: dict[str, Any]) -> dict[str, Any]:
         "status_code": status_code,
         "outcome": outcome.strip(),
         "requested_model": data.get("requested_model") if isinstance(data.get("requested_model"), str) else None,
+        "policy_name": data.get("policy_name") if isinstance(data.get("policy_name"), str) else None,
         "provider": data.get("provider") if isinstance(data.get("provider"), str) else None,
         "model_id": data.get("model_id") if isinstance(data.get("model_id"), str) else None,
         "cache_status": str(data.get("cache_status") or "MISS"),
@@ -151,6 +152,7 @@ async def insert_trace(db_pool: Any, row: dict[str, Any]) -> None:
                 status_code,
                 outcome,
                 requested_model,
+                policy_name,
                 provider,
                 model_id,
                 cache_status,
@@ -169,7 +171,7 @@ async def insert_trace(db_pool: Any, row: dict[str, Any]) -> None:
             )
             VALUES (
                 $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-                $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb, $20
+                $11, $12, $13, $14, $15, $16, $17, $18, $19, $20::jsonb, $21
             )
             ON CONFLICT (trace_id) DO NOTHING
             """,
@@ -178,6 +180,7 @@ async def insert_trace(db_pool: Any, row: dict[str, Any]) -> None:
             row["status_code"],
             row["outcome"],
             row["requested_model"],
+            row["policy_name"],
             row["provider"],
             row["model_id"],
             row["cache_status"],

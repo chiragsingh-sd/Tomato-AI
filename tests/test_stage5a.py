@@ -122,7 +122,7 @@ def _isolate_cache_and_prices():
         yield
     finally:
         _clear_cache()
-        _psql("DELETE FROM provider_models WHERE provider IN ('mock-a', 'mock-b');")
+        _psql("DELETE FROM provider_models WHERE (provider = 'mock-a' AND model_id = 'mock-a-model') OR (provider = 'mock-b' AND model_id = 'mock-b-model');")
         httpx.post(f"{BASE_URL}/api/eval/providers/health/reset", timeout=10.0)
 
 
