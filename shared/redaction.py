@@ -33,14 +33,21 @@ _SSN_RE = re.compile(
     r"(?<!\d)\d{3}-\d{2}-\d{4}(?!\d)"
 )
 _PAN_RE = re.compile(
-    r"\b[A-Z]{5}\d{4}[A-Z]\b"
+    r"\b[A-Z]{5}[0-9\u0966-\u096f]{4}[A-Z]\b"
+)
+_CONTEXT_PAN_RE = re.compile(
+    r"(?i)(?:पैन|pan)(?:\s*(?:कार्ड|card|नंबर|number|no\.?|id)){0,2}\s*[:=\-]?\s*([A-Za-z]{5}[0-9\u0966-\u096f]{4}[A-Za-z])\b"
 )
 _CARD_RE = re.compile(
     r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)"
 )
 _AADHAAR_RE = re.compile(
-    r"(?<!\d)[2-9]\d{3}[\s-]?\d{4}[\s-]?\d{4}(?!\d)"
+    r"(?<!\d)[2-9\u0968-\u096f][0-9\u0966-\u096f]{3}[\s-]?[0-9\u0966-\u096f]{4}[\s-]?[0-9\u0966-\u096f]{4}(?!\d)"
 )
+_CONTEXT_AADHAAR_RE = re.compile(
+    r"(?i)(?:आधार|aadhaar|aadhar|uid)(?:\s*(?:कार्ड|card|नंबर|number|no\.?|id)){0,2}\s*[:=\-]?\s*([0-9\u0966-\u096f]{4}[\s-]?[0-9\u0966-\u096f]{4}[\s-]?[0-9\u0966-\u096f]{4})(?!\d)"
+)
+_DEVANAGARI_TO_ASCII = str.maketrans("०१२३४५६७८९", "0123456789")
 _NON_PII_NUMERIC_KEYS = frozenset({
     "timestamp",
     "created_at",
@@ -55,17 +62,21 @@ _NON_PII_NUMERIC_KEYS = frozenset({
 
 def _is_compact_timestamp(raw: str) -> bool:
     """Return True for bare 12-digit compact YYYYMMDDHHMM timestamps (avoids Aadhaar false positives)."""
-    if not raw.isdigit() or len(raw) != 12:
+    norm = raw.translate(_DEVANAGARI_TO_ASCII)
+    if not norm.isdigit() or len(norm) != 12:
         return False
-    yyyy = int(raw[0:4])
-    mm = int(raw[4:6])
-    dd = int(raw[6:8])
-    hh = int(raw[8:10])
-    mi = int(raw[10:12])
+    yyyy = int(norm[0:4])
+    mm = int(norm[4:6])
+    dd = int(norm[6:8])
+    hh = int(norm[8:10])
+    mi = int(norm[10:12])
     return 1900 <= yyyy <= 2100 and 1 <= mm <= 12 and 1 <= dd <= 31 and 0 <= hh <= 23 and 0 <= mi <= 59
 _PHONE_RE = re.compile(
-    r"(?<!\d)(?<![A-Za-z]-)(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)[\s.-]?|\d{3}[\s.-])\d{3}[\s.-]\d{4}(?!\d)"
-    r"|(?<!\d)(?<![A-Za-z]-)(?:\+91[\s.-]?|0)?[6-9]\d{4}[\s.-]?\d{5}(?!\d)"
+    r"(?<!\d)(?<![A-Za-z]-)(?:\+[0-9\u0966-\u096f]{1,3}[\s.-]?)?(?:\([0-9\u0966-\u096f]{2,4}\)[\s.-]?|[0-9\u0966-\u096f]{3}[\s.-])[0-9\u0966-\u096f]{3}[\s.-][0-9\u0966-\u096f]{4}(?!\d)"
+    r"|(?<!\d)(?<![A-Za-z]-)(?:\+(?:91|९१)[\s.-]?|[0\u0966])?[6-9\u096c-\u096f][0-9\u0966-\u096f]{4}[\s.-]?[0-9\u0966-\u096f]{5}(?!\d)"
+)
+_CONTEXT_PHONE_RE = re.compile(
+    r"(?i)(?:फ़ोन|फोन|मोबाइल|संपर्क|कॉल|phone|mobile|mob|contact|whatsapp)(?:\s*(?:नंबर|number|no\.?)){0,2}\s*[:=\-]?\s*((?:\+[0-9\u0966-\u096f]{1,3}[\s.-]?)?[0-9\u0966-\u096f]{5}[\s.-]?[0-9\u0966-\u096f]{5}|(?:\+[0-9\u0966-\u096f]{1,3}[\s.-]?)?[0-9\u0966-\u096f]{3,4}[\s.-]?[0-9\u0966-\u096f]{6,8})(?!\d)"
 )
 
 
@@ -108,9 +119,18 @@ def redact_text(text: str) -> tuple[str, dict[str, int]]:
     result, n = _SSN_RE.subn("[REDACTED_SSN]", result)
     _bump("ssn", n)
 
-    # 5. PAN
+    # 5. PAN (bare uppercase + Hindi/Hinglish context-aware)
     result, n = _PAN_RE.subn("[REDACTED_PAN]", result)
     _bump("pan", n)
+
+    def _ctx_pan_sub(match: re.Match[str]) -> str:
+        _bump("pan", 1)
+        full = match.group(0)
+        val = match.group(1)
+        idx = full.rfind(val)
+        return full[:idx] + "[REDACTED_PAN]" + full[idx + len(val):]
+
+    result = _CONTEXT_PAN_RE.sub(_ctx_pan_sub, result)
 
     # 6. Credit cards (Luhn check to avoid false positives on order IDs / UUIDs)
     def _card_sub(match: re.Match[str]) -> str:
@@ -132,9 +152,29 @@ def redact_text(text: str) -> tuple[str, dict[str, int]]:
 
     result = _AADHAAR_RE.sub(_aadhaar_sub, result)
 
-    # 8. Phone numbers
+    def _ctx_aadhaar_sub(match: re.Match[str]) -> str:
+        val = match.group(1)
+        if _is_compact_timestamp(val):
+            return match.group(0)
+        _bump("aadhaar", 1)
+        full = match.group(0)
+        idx = full.rfind(val)
+        return full[:idx] + "[REDACTED_AADHAAR]" + full[idx + len(val):]
+
+    result = _CONTEXT_AADHAAR_RE.sub(_ctx_aadhaar_sub, result)
+
+    # 8. Phone numbers (bare + Hindi/Hinglish context-aware)
     result, n = _PHONE_RE.subn("[REDACTED_PHONE]", result)
     _bump("phone", n)
+
+    def _ctx_phone_sub(match: re.Match[str]) -> str:
+        _bump("phone", 1)
+        full = match.group(0)
+        val = match.group(1)
+        idx = full.rfind(val)
+        return full[:idx] + "[REDACTED_PHONE]" + full[idx + len(val):]
+
+    result = _CONTEXT_PHONE_RE.sub(_ctx_phone_sub, result)
 
     return result, counts
 
