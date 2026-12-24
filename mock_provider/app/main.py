@@ -319,6 +319,28 @@ async def chat_completions(request: Request):
             if isinstance(m, dict) and m.get("role") == "system" and isinstance(m.get("content"), str)
         ]
         echo_text = f"SYSTEM={' | '.join(sys_parts)} || USER={echo_text}"
+    elif "[mock_matrix_classify:" in echo_text and echo_text.endswith("]"):
+        case_key = echo_text.split("[mock_matrix_classify:", 1)[1][:-1].strip()
+        sys_text = " ".join(
+            str(m.get("content", ""))
+            for m in messages
+            if isinstance(m, dict) and m.get("role") == "system" and isinstance(m.get("content"), str)
+        )
+        truth = {
+            "refund_damaged": {"decision": "approve", "tier": "priority"},
+            "refund_late": {"decision": "partial_credit", "tier": "standard"},
+            "refund_missing": {"decision": "approve", "tier": "urgent"},
+            "refund_abuse": {"decision": "deny", "tier": "review"},
+        }
+        wrong = {"decision": "deny", "tier": "unknown"}
+        is_v2 = "PROMPT_V2" in sys_text
+        if is_v2 and PROVIDER_NAME == "mock-a":
+            chosen = truth.get(case_key, wrong)
+        elif is_v2:
+            chosen = wrong if case_key == "refund_abuse" else truth.get(case_key, wrong)
+        else:
+            chosen = truth.get(case_key, wrong) if case_key in ("refund_damaged", "refund_late") else wrong
+        echo_text = json.dumps(chosen, sort_keys=True)
     is_stream = bool(payload.get("stream", False))
     include_usage = (
         isinstance(payload.get("stream_options"), dict)

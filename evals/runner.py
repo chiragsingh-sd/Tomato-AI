@@ -907,6 +907,264 @@ def _parse_optional_decimal(raw: str | None) -> Decimal | None:
     return val
 
 
+def load_matrix_dataset(dataset_path: Path, *, max_cases: int = 50) -> list[dict[str, Any]]:
+    if not dataset_path.is_file():
+        raise ValueError(f"Matrix dataset not found: {dataset_path.name}")
+    cases: list[dict[str, Any]] = []
+    for line_no, raw in enumerate(dataset_path.read_text(encoding="utf-8").splitlines(), start=1):
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        obj = json.loads(stripped)
+        if not isinstance(obj, dict):
+            raise ValueError(f"Line {line_no}: expected JSON object")
+        for req in ("case_id", "messages", "expect"):
+            if req not in obj:
+                raise ValueError(f"Line {line_no}: missing required field '{req}'")
+        if not isinstance(obj["messages"], list) or not isinstance(obj["expect"], dict):
+            raise ValueError(f"Line {line_no}: invalid messages/expect types")
+        cases.append(obj)
+        if len(cases) > max_cases:
+            raise ValueError(f"Matrix dataset exceeds max_cases={max_cases}")
+    if not cases:
+        raise ValueError("Matrix dataset is empty.")
+    return cases
+
+
+def evaluate_matrix_expectation(content: str | None, expect: dict[str, Any]) -> tuple[bool, list[str]]:
+    text = content or ""
+    failures: list[str] = []
+    if "equals" in expect and text.strip() != str(expect["equals"]).strip():
+        failures.append("equals mismatch")
+    if "contains" in expect:
+        needles = expect["contains"] if isinstance(expect["contains"], list) else [expect["contains"]]
+        for needle in needles:
+            if str(needle) not in text:
+                failures.append(f"missing substring: {_safe_text(needle)[:40]}")
+    if "json_equals" in expect or "json_contains" in expect:
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            failures.append("output is not valid JSON")
+            return False, failures
+        if "json_equals" in expect and parsed != expect["json_equals"]:
+            failures.append("json_equals mismatch")
+        if "json_contains" in expect:
+            expected_kv = expect["json_contains"]
+            if not isinstance(parsed, dict) or not isinstance(expected_kv, dict):
+                failures.append("json_contains expects objects")
+            else:
+                for k, v in expected_kv.items():
+                    if k not in parsed or parsed[k] != v:
+                        failures.append(f"json_contains mismatch for key '{_safe_text(k)}'")
+    return not failures, failures
+
+
+def summarize_matrix_cells(
+    cells: list[dict[str, Any]],
+    prompt_versions: list[int],
+    models: list[str],
+) -> dict[str, Any]:
+    by_key = {(int(c["prompt_version"]), str(c["model"])): c for c in cells}
+    deltas_v2_minus_v1: dict[str, dict[str, Any]] = {}
+    if len(prompt_versions) >= 2:
+        v_low, v_high = int(prompt_versions[0]), int(prompt_versions[-1])
+        for model in models:
+            c1 = by_key.get((v_low, model))
+            c2 = by_key.get((v_high, model))
+            if c1 is not None and c2 is not None:
+                p95_1 = c1["p95_ms"]
+                p95_2 = c2["p95_ms"]
+                deltas_v2_minus_v1[model] = {
+                    "from_version": v_low,
+                    "to_version": v_high,
+                    "accuracy_delta": round(float(c2["accuracy"]) - float(c1["accuracy"]), 6),
+                    "p95_ms_delta": (p95_2 - p95_1) if (p95_1 is not None and p95_2 is not None) else None,
+                    "cost_inr_delta": str(Decimal(str(c2["total_cost_inr"])) - Decimal(str(c1["total_cost_inr"]))),
+                }
+
+    best_acc = max(cells, key=lambda c: (float(c["accuracy"]), -Decimal(str(c["total_cost_inr"])))) if cells else None
+    lowest_cost = min(cells, key=lambda c: (Decimal(str(c["total_cost_inr"])), -float(c["accuracy"]))) if cells else None
+    timed_cells = [c for c in cells if c.get("p95_ms") is not None]
+    fastest_p95 = min(timed_cells, key=lambda c: (int(c["p95_ms"]), -float(c["accuracy"]))) if timed_cells else None
+
+    def _brief(cell: dict[str, Any] | None) -> dict[str, Any] | None:
+        if cell is None:
+            return None
+        return {
+            "prompt_version": int(cell["prompt_version"]),
+            "model": cell["model"],
+            "accuracy": float(cell["accuracy"]),
+            "p95_ms": cell["p95_ms"],
+            "total_cost_inr": str(cell["total_cost_inr"]),
+        }
+
+    return {
+        "cell_count": len(cells),
+        "deltas_v2_minus_v1": deltas_v2_minus_v1,
+        "best_accuracy": _brief(best_acc),
+        "lowest_cost": _brief(lowest_cost),
+        "fastest_p95": _brief(fastest_p95),
+    }
+
+
+async def run_matrix_eval_async(
+    *,
+    dataset_path: Path,
+    base_url: str,
+    api_key: str,
+    prompt_name: str,
+    prompt_versions: list[int],
+    models: list[str],
+    cost_lookup_fn: Any | None = None,
+    timeout_s: float = 30.0,
+    max_cells: int = 16,
+    max_cases: int = 50,
+) -> dict[str, Any]:
+    if not prompt_versions or not models:
+        raise ValueError("prompt_versions and models must both be non-empty.")
+    if len(prompt_versions) * len(models) > max_cells:
+        raise ValueError(f"Matrix exceeds max_cells={max_cells}.")
+    cases = load_matrix_dataset(dataset_path, max_cases=max_cases)
+    clean_base = base_url.rstrip("/")
+    cells: list[dict[str, Any]] = []
+
+    async with httpx.AsyncClient(timeout=timeout_s) as client:
+        for pv in prompt_versions:
+            for model in models:
+                latencies: list[int] = []
+                total_cost = Decimal("0")
+                total_tokens = 0
+                passed = 0
+                failed = 0
+                errors = 0
+                case_rows: list[dict[str, Any]] = []
+                for case in cases:
+                    body = {
+                        "model": model,
+                        "messages": case["messages"],
+                        "tomato_prompt": {
+                            "name": prompt_name,
+                            "version": int(pv),
+                            "variables": case.get("variables") if isinstance(case.get("variables"), dict) else {},
+                        },
+                    }
+                    t0 = time.monotonic()
+                    trace_id: str | None = None
+                    case_cost = Decimal("0")
+                    case_tokens = 0
+                    try:
+                        resp = await client.post(
+                            f"{clean_base}/v1/chat/completions",
+                            headers={
+                                "Authorization": f"Bearer {api_key}",
+                                "X-Tomato-Cache-Control": "no-cache",
+                            },
+                            json=body,
+                        )
+                        latency_ms = int((time.monotonic() - t0) * 1000)
+                        latencies.append(latency_ms)
+                        trace_id = resp.headers.get("x-tomato-trace-id")
+                        if resp.status_code != 200:
+                            errors += 1
+                            case_rows.append(
+                                {
+                                    "case_id": case["case_id"],
+                                    "status": "error",
+                                    "status_code": resp.status_code,
+                                    "latency_ms": latency_ms,
+                                    "trace_id": trace_id,
+                                    "failures": [f"HTTP {resp.status_code}"],
+                                }
+                            )
+                            continue
+                        resp_json = resp.json()
+                        usage = resp_json.get("usage") if isinstance(resp_json, dict) else None
+                        if isinstance(usage, dict):
+                            pt = usage.get("prompt_tokens")
+                            tt = usage.get("total_tokens")
+                            ct = usage.get("completion_tokens")
+                            if isinstance(tt, int) and not isinstance(tt, bool):
+                                case_tokens = max(0, tt)
+                            elif isinstance(pt, int) and isinstance(ct, int):
+                                case_tokens = max(0, pt) + max(0, ct)
+                        if cost_lookup_fn is not None and trace_id:
+                            looked_up = await cost_lookup_fn(trace_id)
+                            if looked_up is not None:
+                                case_cost, ledger_tokens = looked_up
+                                if ledger_tokens > 0:
+                                    case_tokens = ledger_tokens
+                        content = ""
+                        choices = resp_json.get("choices") if isinstance(resp_json, dict) else None
+                        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+                            msg = choices[0].get("message")
+                            if isinstance(msg, dict) and isinstance(msg.get("content"), str):
+                                content = msg["content"]
+                        ok, fails = evaluate_matrix_expectation(content, case["expect"])
+                        if ok:
+                            passed += 1
+                            status = "passed"
+                        else:
+                            failed += 1
+                            status = "failed"
+                        total_cost += case_cost
+                        total_tokens += case_tokens
+                        case_rows.append(
+                            {
+                                "case_id": case["case_id"],
+                                "status": status,
+                                "status_code": 200,
+                                "latency_ms": latency_ms,
+                                "trace_id": trace_id,
+                                "cost_inr": str(case_cost),
+                                "tokens": case_tokens,
+                                "failures": fails,
+                            }
+                        )
+                    except Exception as exc:
+                        latency_ms = int((time.monotonic() - t0) * 1000)
+                        errors += 1
+                        case_rows.append(
+                            {
+                                "case_id": case["case_id"],
+                                "status": "error",
+                                "status_code": None,
+                                "latency_ms": latency_ms,
+                                "trace_id": trace_id,
+                                "failures": [type(exc).__name__],
+                            }
+                        )
+                total = len(cases)
+                accuracy = round(passed / total, 6) if total > 0 else 0.0
+                cells.append(
+                    {
+                        "prompt_version": int(pv),
+                        "model": model,
+                        "total": total,
+                        "passed": passed,
+                        "failed": failed,
+                        "errors": errors,
+                        "pass_rate": accuracy,
+                        "accuracy": accuracy,
+                        "p50_ms": percentile_nearest_rank(latencies, 0.50),
+                        "p95_ms": percentile_nearest_rank(latencies, 0.95),
+                        "total_cost_inr": str(total_cost),
+                        "total_tokens": total_tokens,
+                        "cases": case_rows,
+                    }
+                )
+
+    summary = summarize_matrix_cells(cells, prompt_versions, models)
+    return {
+        "dataset_name": dataset_path.name,
+        "prompt_name": prompt_name,
+        "prompt_versions": [int(v) for v in prompt_versions],
+        "models": list(models),
+        "summary": summary,
+        "cells": cells,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Tomato AI Platform Automated Eval Runner")
     parser.add_argument("--dataset", default="evals/datasets/stage6a_core.jsonl", help="Path to JSONL dataset")
@@ -920,7 +1178,40 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--min-pass-rate", type=float, default=1.0, help="Minimum pass_rate threshold (0.0-1.0)")
     parser.add_argument("--max-p95-ms", type=int, default=None, help="Optional maximum p95 latency in ms")
     parser.add_argument("--max-cost-inr", type=_parse_optional_decimal, default=None, help="Optional max total cost in INR")
+    parser.add_argument("--matrix", action="store_true", help="Run cross-model prompt version matrix mode")
+    parser.add_argument("--prompt-name", default=None, help="Prompt name for --matrix mode")
+    parser.add_argument("--prompt-versions", default="1,2", help="Comma-separated prompt versions for --matrix mode")
+    parser.add_argument("--models", default="mock-a-model,mock-b-model", help="Comma-separated models for --matrix mode")
     args = parser.parse_args(argv)
+
+    if args.matrix:
+        import asyncio as _asyncio
+
+        if args.mode == "live" and not args.confirm_live:
+            print("Eval runner error: --mode live requires --confirm-live", file=sys.stderr)
+            return 1
+        if not args.prompt_name or not args.api_key:
+            print("Eval runner error: --matrix requires --prompt-name and --api-key", file=sys.stderr)
+            return 1
+        versions = [int(v.strip()) for v in args.prompt_versions.split(",") if v.strip()]
+        models = [m.strip() for m in args.models.split(",") if m.strip()]
+        matrix_report = _asyncio.run(
+            run_matrix_eval_async(
+                dataset_path=Path(args.dataset),
+                base_url=args.base_url,
+                api_key=args.api_key,
+                prompt_name=args.prompt_name,
+                prompt_versions=versions,
+                models=models,
+            )
+        )
+        out_dir = Path(args.output_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        run_id = f"matrix-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
+        json_path = out_dir / f"{run_id}.json"
+        json_path.write_text(json.dumps(matrix_report, indent=2), encoding="utf-8")
+        print(f"run_id={run_id} cells={matrix_report['summary']['cell_count']} report={json_path}")
+        return 0
 
     try:
         exit_code, report, json_path, md_path = run_eval(

@@ -1,11 +1,14 @@
+import asyncio
 from contextlib import asynccontextmanager
 from decimal import Decimal
 import hmac
 import json
 import logging
+from pathlib import Path
 import re
 import time
 from typing import Literal
+import uuid
 
 import asyncpg
 from fastapi import FastAPI, HTTPException, Request, status
@@ -88,6 +91,7 @@ async def lifespan(app: FastAPI):
     app.state.db_pool = await create_pool(settings.database_url)
     app.state.redis = Redis.from_url(settings.redis_url, decode_responses=True)
     applied = await run_migrations(app.state.db_pool, settings.migrations_dir)
+    app.state.eval_tasks = set()
     seeded = await seed_provider_models(app.state.db_pool, providers=app.state.providers)
     logger.info(
         "control_plane started eval_hooks_enabled=%s providers=%s migrations_applied=%s models_seeded=%s",
@@ -976,6 +980,292 @@ async def eval_create_prompt_version(request: Request, name: str):
 async def eval_promote_prompt(request: Request, name: str):
     _require_eval_hooks(request)
     return await _promote_prompt_impl(request, name)
+
+
+_SAFE_DATASET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}\.jsonl$")
+
+
+class EvalMatrixRunRequest(BaseModel):
+    prompt_name: str = Field(min_length=1, max_length=64)
+    prompt_versions: list[int] = Field(min_length=1, max_length=4)
+    models: list[str] = Field(min_length=1, max_length=4)
+    dataset_name: str = Field(default="prompt_matrix.jsonl", min_length=1, max_length=70)
+
+
+def _format_eval_run_row(row, *, include_results: bool) -> dict:
+    pv = row["prompt_versions"]
+    models = row["models"]
+    cfg = row["config"]
+    summary = row["summary"]
+    results = row["results"]
+    if isinstance(pv, str):
+        pv = json.loads(pv)
+    if isinstance(models, str):
+        models = json.loads(models)
+    if isinstance(cfg, str):
+        cfg = json.loads(cfg)
+    if isinstance(summary, str):
+        summary = json.loads(summary)
+    if isinstance(results, str):
+        results = json.loads(results)
+    out = {
+        "id": row["id"],
+        "status": row["status"],
+        "dataset_name": row["dataset_name"],
+        "prompt_name": row["prompt_name"],
+        "prompt_versions": pv if isinstance(pv, list) else [],
+        "models": models if isinstance(models, list) else [],
+        "config": cfg if isinstance(cfg, dict) else {},
+        "summary": summary if isinstance(summary, dict) else None,
+        "error": row["error"],
+        "created_at": row["created_at"].isoformat() if row["created_at"] else None,
+        "started_at": row["started_at"].isoformat() if row["started_at"] else None,
+        "completed_at": row["completed_at"].isoformat() if row["completed_at"] else None,
+    }
+    if include_results:
+        out["results"] = results if isinstance(results, list) else []
+    return out
+
+
+async def _execute_eval_matrix_job(
+    app: FastAPI,
+    run_id: str,
+    dataset_path: Path,
+    prompt_name: str,
+    prompt_versions: list[int],
+    models: list[str],
+) -> None:
+    from evals.runner import run_matrix_eval_async
+
+    settings = app.state.settings
+    db_pool = app.state.db_pool
+    ephemeral_key_id: int | None = None
+    try:
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE eval_runs SET status = 'running', started_at = NOW() WHERE id = $1",
+                run_id,
+            )
+            team_id = await conn.fetchval(
+                """
+                INSERT INTO teams (rpm, budget_inr, is_eval, blocked_topics, routing_policy)
+                VALUES (600, 100.00, true, '{}', 'default')
+                RETURNING id
+                """
+            )
+            raw_key, key_prefix, key_hash = generate_api_key()
+            ephemeral_key_id = await conn.fetchval(
+                """
+                INSERT INTO api_keys (team_id, key_prefix, key_hash, label)
+                VALUES ($1, $2, $3, $4)
+                RETURNING id
+                """,
+                team_id,
+                key_prefix,
+                key_hash,
+                f"eval-run:{run_id}",
+            )
+
+        async def _cost_lookup(trace_id: str) -> tuple[Decimal, int] | None:
+            async with db_pool.acquire() as conn:
+                r = await conn.fetchrow(
+                    """
+                    SELECT
+                        COALESCE(SUM(cost_inr), 0) AS cost_inr,
+                        COALESCE(SUM(prompt_tokens + billable_output_tokens), 0)::bigint AS tokens
+                    FROM usage_ledger
+                    WHERE trace_id = $1 OR trace_id = $2
+                    """,
+                    trace_id,
+                    f"{trace_id}:repair",
+                )
+            if r is None:
+                return None
+            return Decimal(str(r["cost_inr"])), int(r["tokens"])
+
+        matrix = await run_matrix_eval_async(
+            dataset_path=dataset_path,
+            base_url=settings.gateway_internal_url,
+            api_key=raw_key,
+            prompt_name=prompt_name,
+            prompt_versions=prompt_versions,
+            models=models,
+            cost_lookup_fn=_cost_lookup,
+            timeout_s=30.0,
+            max_cells=16,
+            max_cases=50,
+        )
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                """
+                UPDATE eval_runs
+                SET status = 'completed',
+                    summary = $2::jsonb,
+                    results = $3::jsonb,
+                    completed_at = NOW(),
+                    error = NULL
+                WHERE id = $1
+                """,
+                run_id,
+                json.dumps(matrix["summary"]),
+                json.dumps(matrix["cells"]),
+            )
+        logger.info("eval_run.completed run_id=%s cells=%s", run_id, len(matrix["cells"]))
+    except Exception as exc:
+        safe_err = f"{type(exc).__name__}: {str(exc)[:200]}"
+        logger.warning("eval_run.failed run_id=%s err=%s", run_id, type(exc).__name__)
+        try:
+            async with db_pool.acquire() as conn:
+                await conn.execute(
+                    """
+                    UPDATE eval_runs
+                    SET status = 'failed', error = $2, completed_at = NOW()
+                    WHERE id = $1
+                    """,
+                    run_id,
+                    safe_err,
+                )
+        except Exception:
+            logger.warning("eval_run.status_update_failed run_id=%s", run_id)
+    finally:
+        if ephemeral_key_id is not None:
+            try:
+                async with db_pool.acquire() as conn:
+                    await conn.execute(
+                        "UPDATE api_keys SET revoked_at = NOW() WHERE id = $1 AND revoked_at IS NULL",
+                        ephemeral_key_id,
+                    )
+            except Exception:
+                logger.warning("eval_run.key_revoke_failed run_id=%s", run_id)
+
+
+async def _create_eval_run_impl(request: Request) -> JSONResponse:
+    raw_body = await request.body()
+    try:
+        payload = EvalMatrixRunRequest.model_validate_json(raw_body)
+    except ValidationError as exc:
+        return _sanitized_validation_response(exc)
+    prompt_name = payload.prompt_name.strip()
+    if not _PROMPT_NAME_RE.match(prompt_name):
+        return JSONResponse(status_code=422, content={"detail": "Invalid prompt_name."})
+    versions = [int(v) for v in payload.prompt_versions]
+    if any(v < 1 for v in versions):
+        return JSONResponse(status_code=422, content={"detail": "prompt_versions must be positive integers."})
+    models = [m.strip() for m in payload.models if m.strip()]
+    if not models or len(versions) * len(models) > 16:
+        return JSONResponse(status_code=422, content={"detail": "Matrix cells must be between 1 and 16."})
+    dataset_name = payload.dataset_name.strip()
+    if not _SAFE_DATASET_RE.match(dataset_name):
+        return JSONResponse(status_code=422, content={"detail": "Invalid dataset_name."})
+    dataset_path = Path(request.app.state.settings.evals_datasets_dir) / dataset_name
+    if not dataset_path.is_file():
+        return JSONResponse(status_code=404, content={"detail": "Dataset not found."})
+
+    run_id = f"run-{uuid.uuid4().hex[:12]}"
+    cfg = {"max_cells": 16, "max_cases": 50}
+    async with request.app.state.db_pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            INSERT INTO eval_runs (id, status, dataset_name, prompt_name, prompt_versions, models, config)
+            VALUES ($1, 'queued', $2, $3, $4::jsonb, $5::jsonb, $6::jsonb)
+            RETURNING id, status, dataset_name, prompt_name, prompt_versions, models, config,
+                      summary, results, error, created_at, started_at, completed_at
+            """,
+            run_id,
+            dataset_name,
+            prompt_name,
+            json.dumps(versions),
+            json.dumps(models),
+            json.dumps(cfg),
+        )
+    task = asyncio.create_task(
+        _execute_eval_matrix_job(
+            request.app,
+            run_id,
+            dataset_path,
+            prompt_name,
+            versions,
+            models,
+        )
+    )
+    request.app.state.eval_tasks.add(task)
+    task.add_done_callback(request.app.state.eval_tasks.discard)
+    logger.info("eval_run.queued run_id=%s prompt=%s versions=%s models=%s", run_id, prompt_name, versions, len(models))
+    return JSONResponse(status_code=202, content=_format_eval_run_row(row, include_results=False))
+
+
+async def _list_eval_runs_impl(request: Request, limit: int = 25) -> JSONResponse:
+    clamped = max(1, min(100, int(limit)))
+    async with request.app.state.db_pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT id, status, dataset_name, prompt_name, prompt_versions, models, config,
+                   summary, results, error, created_at, started_at, completed_at
+            FROM eval_runs
+            ORDER BY created_at DESC
+            LIMIT $1
+            """,
+            clamped,
+        )
+    return JSONResponse(content={"runs": [_format_eval_run_row(r, include_results=False) for r in rows]})
+
+
+async def _get_eval_run_impl(request: Request, run_id: str) -> JSONResponse:
+    async with request.app.state.db_pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            SELECT id, status, dataset_name, prompt_name, prompt_versions, models, config,
+                   summary, results, error, created_at, started_at, completed_at
+            FROM eval_runs
+            WHERE id = $1
+            """,
+            run_id.strip(),
+        )
+    if row is None:
+        return JSONResponse(status_code=404, content={"detail": "Eval run not found."})
+    return JSONResponse(content=_format_eval_run_row(row, include_results=True))
+
+
+@app.post("/api/admin/evals/runs", status_code=202)
+async def admin_create_eval_run(request: Request):
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+    return await _create_eval_run_impl(request)
+
+
+@app.get("/api/admin/evals/runs")
+async def admin_list_eval_runs(request: Request, limit: int = 25):
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+    return await _list_eval_runs_impl(request, limit=limit)
+
+
+@app.get("/api/admin/evals/runs/{run_id}")
+async def admin_get_eval_run(request: Request, run_id: str):
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+    return await _get_eval_run_impl(request, run_id)
+
+
+@app.post("/api/eval/runs", status_code=202)
+async def eval_create_run(request: Request):
+    _require_eval_hooks(request)
+    return await _create_eval_run_impl(request)
+
+
+@app.get("/api/eval/runs")
+async def eval_list_runs(request: Request, limit: int = 25):
+    _require_eval_hooks(request)
+    return await _list_eval_runs_impl(request, limit=limit)
+
+
+@app.get("/api/eval/runs/{run_id}")
+async def eval_get_run(request: Request, run_id: str):
+    _require_eval_hooks(request)
+    return await _get_eval_run_impl(request, run_id)
 
 
 @app.put("/api/eval/policy")

@@ -18,6 +18,8 @@ class Settings(BaseSettings):
     eval_daily_budget_cap_inr: float = 500.0
     providers_config: str
     migrations_dir: str = "/app/migrations"
+    gateway_internal_url: str = "http://gateway:8000"
+    evals_datasets_dir: str = "/app/evals/datasets"
 
     @property
     def providers(self) -> list[ProviderConfig]:
