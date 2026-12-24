@@ -202,6 +202,7 @@ def _inspect_headers(payload: dict[str, Any], request: Request) -> dict[str, str
         for m in messages
     )
     saw_reasoning = "reasoning_effort" in payload
+    saw_tomato_prompt = "tomato_prompt" in payload
     all_texts = _collect_message_texts(messages)
     saw_unredacted_pii = any(rx.search(text) for text in all_texts for rx in _INSPECT_PII_RES)
     saw_placeholder = any("[REDACTED_" in text for text in all_texts)
@@ -211,6 +212,7 @@ def _inspect_headers(payload: dict[str, Any], request: Request) -> dict[str, str
         "X-Mock-Saw-Extra-Content": "true" if saw_extra else "false",
         "X-Mock-Saw-Thought-Signature": "true" if saw_thought_sig else "false",
         "X-Mock-Saw-Reasoning-Effort": "true" if saw_reasoning else "false",
+        "X-Mock-Saw-Tomato-Prompt": "true" if saw_tomato_prompt else "false",
         "X-Mock-Saw-Unredacted-PII": "true" if saw_unredacted_pii else "false",
         "X-Mock-Saw-Placeholder": "true" if saw_placeholder else "false",
     }
@@ -310,6 +312,13 @@ async def chat_completions(request: Request):
         echo_text = raw_after if has_repair_marker else "not-valid-json{"
     elif marker_literal is not None:
         echo_text = marker_literal.split("[mock_json_literal:", 1)[1][:-1]
+    elif "[mock_echo_system]" in echo_text:
+        sys_parts = [
+            str(m.get("content", ""))
+            for m in messages
+            if isinstance(m, dict) and m.get("role") == "system" and isinstance(m.get("content"), str)
+        ]
+        echo_text = f"SYSTEM={' | '.join(sys_parts)} || USER={echo_text}"
     is_stream = bool(payload.get("stream", False))
     include_usage = (
         isinstance(payload.get("stream_options"), dict)

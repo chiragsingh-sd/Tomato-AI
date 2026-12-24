@@ -327,8 +327,10 @@ def compute_scope_hash(
     requested_model: str,
     candidates: Sequence[Candidate],
     payload: dict[str, Any],
+    *,
+    prompt_scope: tuple[str, int, str] | None = None,
 ) -> str:
-    """Hash resolved candidate chain + request model + generation parameters."""
+    """Hash resolved candidate chain + request model + generation parameters + optional prompt version."""
     scope_obj: dict[str, Any] = {
         "candidates": [[c.provider.name, c.model] for c in candidates],
         "requested_model": requested_model,
@@ -336,6 +338,13 @@ def compute_scope_hash(
     for key in _SCOPE_PARAM_KEYS:
         if key in payload and payload[key] is not None:
             scope_obj[key] = payload[key]
+    if prompt_scope is not None:
+        p_name, p_ver, p_rendered = prompt_scope
+        scope_obj["prompt"] = [
+            p_name,
+            p_ver,
+            hashlib.sha256(p_rendered.encode("utf-8")).hexdigest(),
+        ]
     return hashlib.sha256(_canonical_json(scope_obj).encode("utf-8")).hexdigest()
 
 

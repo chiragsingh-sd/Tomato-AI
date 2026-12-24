@@ -3,13 +3,16 @@ from decimal import Decimal
 import hmac
 import json
 import logging
+import re
 import time
 from typing import Literal
 
+import asyncpg
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationError
 from redis.asyncio import Redis
+from redis.exceptions import RedisError
 
 from app.config import get_settings
 from app.db import create_pool
@@ -630,6 +633,351 @@ async def get_admin_cache_stats(
         return JSONResponse(content=await _compute_cache_stats(conn, team_id=team_id, window_hours=window_hours))
 
 
+_PROMPT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$")
+_PROMPT_VAR_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
+_PROMPT_VER_REDIS_PREFIX = "prompt:ver:"
+
+
+class PromptCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    description: str = Field(default="", max_length=500)
+    template: str = Field(min_length=1, max_length=16000)
+    variables: list[str] | None = None
+    model_hint: str | None = Field(default=None, max_length=128)
+
+
+class PromptVersionCreateRequest(BaseModel):
+    template: str = Field(min_length=1, max_length=16000)
+    variables: list[str] | None = None
+    model_hint: str | None = Field(default=None, max_length=128)
+
+
+class PromptPromoteRequest(BaseModel):
+    version: int = Field(ge=1, le=1_000_000)
+
+
+def _extract_prompt_vars(template: str, declared: list[str] | None) -> list[str]:
+    extracted = {m.group(1) for m in _PROMPT_VAR_RE.finditer(template)}
+    if declared:
+        for v in declared:
+            clean = str(v).strip()
+            if clean:
+                extracted.add(clean)
+    return sorted(extracted)
+
+
+async def _set_prompt_active_version_redis(request: Request, name: str, version: int) -> None:
+    try:
+        await request.app.state.redis.set(f"{_PROMPT_VER_REDIS_PREFIX}{name}", str(int(version)))
+    except RedisError:
+        logger.warning("prompt.redis_set_failed name=%s version=%s", name, version)
+
+
+async def _list_prompts_impl(request: Request) -> JSONResponse:
+    async with request.app.state.db_pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT
+                p.name,
+                p.description,
+                p.active_version,
+                p.created_at,
+                p.updated_at,
+                COALESCE(MAX(v.version), 0)::int AS latest_version,
+                COUNT(v.id)::int AS version_count
+            FROM prompts p
+            LEFT JOIN prompt_versions v ON v.prompt_name = p.name
+            GROUP BY p.name, p.description, p.active_version, p.created_at, p.updated_at
+            ORDER BY p.name ASC
+            """
+        )
+    return JSONResponse(
+        content={
+            "prompts": [
+                {
+                    "name": r["name"],
+                    "description": r["description"],
+                    "active_version": int(r["active_version"]) if r["active_version"] is not None else None,
+                    "latest_version": int(r["latest_version"]),
+                    "version_count": int(r["version_count"]),
+                    "created_at": r["created_at"].isoformat() if r["created_at"] else None,
+                    "updated_at": r["updated_at"].isoformat() if r["updated_at"] else None,
+                }
+                for r in rows
+            ]
+        }
+    )
+
+
+async def _create_prompt_impl(request: Request) -> JSONResponse:
+    import json as _json
+
+    raw_body = await request.body()
+    try:
+        payload = PromptCreateRequest.model_validate_json(raw_body)
+    except ValidationError as exc:
+        return _sanitized_validation_response(exc)
+    name = payload.name.strip()
+    if not _PROMPT_NAME_RE.match(name):
+        return JSONResponse(status_code=422, content={"detail": "Invalid prompt name format."})
+    vars_list = _extract_prompt_vars(payload.template, payload.variables)
+    vars_json = _json.dumps(vars_list)
+    try:
+        async with request.app.state.db_pool.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    """
+                    INSERT INTO prompts (name, description, active_version)
+                    VALUES ($1, $2, 1)
+                    RETURNING name, description, active_version, created_at, updated_at
+                    """,
+                    name,
+                    payload.description.strip(),
+                )
+                v_row = await conn.fetchrow(
+                    """
+                    INSERT INTO prompt_versions (prompt_name, version, template, variables, model_hint)
+                    VALUES ($1, 1, $2, $3::jsonb, $4)
+                    RETURNING id, version, template, variables, model_hint, created_at
+                    """,
+                    name,
+                    payload.template,
+                    vars_json,
+                    payload.model_hint.strip() if payload.model_hint else None,
+                )
+    except asyncpg.UniqueViolationError:
+        return JSONResponse(status_code=409, content={"detail": f"Prompt '{name}' already exists."})
+    await _set_prompt_active_version_redis(request, name, 1)
+    logger.info("prompt.created name=%s version=1", name)
+    return JSONResponse(
+        status_code=201,
+        content={
+            "name": row["name"],
+            "description": row["description"],
+            "active_version": int(row["active_version"]),
+            "created_at": row["created_at"].isoformat() if row["created_at"] else None,
+            "updated_at": row["updated_at"].isoformat() if row["updated_at"] else None,
+            "version": {
+                "id": int(v_row["id"]),
+                "version": int(v_row["version"]),
+                "template": v_row["template"],
+                "variables": vars_list,
+                "model_hint": v_row["model_hint"],
+                "created_at": v_row["created_at"].isoformat() if v_row["created_at"] else None,
+            },
+        },
+    )
+
+
+async def _get_prompt_impl(request: Request, name: str) -> JSONResponse:
+    import json as _json
+
+    clean = name.strip()
+    async with request.app.state.db_pool.acquire() as conn:
+        p_row = await conn.fetchrow(
+            "SELECT name, description, active_version, created_at, updated_at FROM prompts WHERE name = $1",
+            clean,
+        )
+        if p_row is None:
+            return JSONResponse(status_code=404, content={"detail": "Prompt not found."})
+        v_rows = await conn.fetch(
+            """
+            SELECT id, version, template, variables, model_hint, created_at
+            FROM prompt_versions
+            WHERE prompt_name = $1
+            ORDER BY version ASC
+            """,
+            clean,
+        )
+    versions = []
+    for vr in v_rows:
+        rv = vr["variables"]
+        if isinstance(rv, str):
+            rv = _json.loads(rv)
+        versions.append(
+            {
+                "id": int(vr["id"]),
+                "version": int(vr["version"]),
+                "template": vr["template"],
+                "variables": rv if isinstance(rv, list) else [],
+                "model_hint": vr["model_hint"],
+                "created_at": vr["created_at"].isoformat() if vr["created_at"] else None,
+            }
+        )
+    return JSONResponse(
+        content={
+            "name": p_row["name"],
+            "description": p_row["description"],
+            "active_version": int(p_row["active_version"]) if p_row["active_version"] is not None else None,
+            "created_at": p_row["created_at"].isoformat() if p_row["created_at"] else None,
+            "updated_at": p_row["updated_at"].isoformat() if p_row["updated_at"] else None,
+            "versions": versions,
+        }
+    )
+
+
+async def _create_prompt_version_impl(request: Request, name: str) -> JSONResponse:
+    import json as _json
+
+    clean = name.strip()
+    raw_body = await request.body()
+    try:
+        payload = PromptVersionCreateRequest.model_validate_json(raw_body)
+    except ValidationError as exc:
+        return _sanitized_validation_response(exc)
+    vars_list = _extract_prompt_vars(payload.template, payload.variables)
+    vars_json = _json.dumps(vars_list)
+    async with request.app.state.db_pool.acquire() as conn:
+        async with conn.transaction():
+            p_row = await conn.fetchrow("SELECT name FROM prompts WHERE name = $1 FOR UPDATE", clean)
+            if p_row is None:
+                return JSONResponse(status_code=404, content={"detail": "Prompt not found."})
+            next_ver = int(
+                await conn.fetchval(
+                    "SELECT COALESCE(MAX(version), 0) + 1 FROM prompt_versions WHERE prompt_name = $1",
+                    clean,
+                )
+            )
+            v_row = await conn.fetchrow(
+                """
+                INSERT INTO prompt_versions (prompt_name, version, template, variables, model_hint)
+                VALUES ($1, $2, $3, $4::jsonb, $5)
+                RETURNING id, version, template, variables, model_hint, created_at
+                """,
+                clean,
+                next_ver,
+                payload.template,
+                vars_json,
+                payload.model_hint.strip() if payload.model_hint else None,
+            )
+            await conn.execute("UPDATE prompts SET updated_at = NOW() WHERE name = $1", clean)
+    logger.info("prompt.version_created name=%s version=%s", clean, next_ver)
+    return JSONResponse(
+        status_code=201,
+        content={
+            "prompt_name": clean,
+            "id": int(v_row["id"]),
+            "version": int(v_row["version"]),
+            "template": v_row["template"],
+            "variables": vars_list,
+            "model_hint": v_row["model_hint"],
+            "created_at": v_row["created_at"].isoformat() if v_row["created_at"] else None,
+        },
+    )
+
+
+async def _promote_prompt_impl(request: Request, name: str) -> JSONResponse:
+    clean = name.strip()
+    raw_body = await request.body()
+    try:
+        payload = PromptPromoteRequest.model_validate_json(raw_body)
+    except ValidationError as exc:
+        return _sanitized_validation_response(exc)
+    async with request.app.state.db_pool.acquire() as conn:
+        async with conn.transaction():
+            p_row = await conn.fetchrow("SELECT name, active_version FROM prompts WHERE name = $1 FOR UPDATE", clean)
+            if p_row is None:
+                return JSONResponse(status_code=404, content={"detail": "Prompt not found."})
+            exists = await conn.fetchval(
+                "SELECT 1 FROM prompt_versions WHERE prompt_name = $1 AND version = $2",
+                clean,
+                payload.version,
+            )
+            if exists is None:
+                return JSONResponse(status_code=404, content={"detail": f"Version {payload.version} not found."})
+            prev_ver = int(p_row["active_version"]) if p_row["active_version"] is not None else None
+            updated = await conn.fetchrow(
+                """
+                UPDATE prompts
+                SET active_version = $2, updated_at = NOW()
+                WHERE name = $1
+                RETURNING name, active_version, updated_at
+                """,
+                clean,
+                payload.version,
+            )
+    await _set_prompt_active_version_redis(request, clean, payload.version)
+    logger.info("prompt.promoted name=%s prev=%s active=%s", clean, prev_ver, payload.version)
+    return JSONResponse(
+        content={
+            "name": updated["name"],
+            "previous_version": prev_ver,
+            "active_version": int(updated["active_version"]),
+            "updated_at": updated["updated_at"].isoformat() if updated["updated_at"] else None,
+        }
+    )
+
+
+@app.get("/api/admin/prompts")
+async def admin_list_prompts(request: Request):
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+    return await _list_prompts_impl(request)
+
+
+@app.post("/api/admin/prompts")
+async def admin_create_prompt(request: Request):
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+    return await _create_prompt_impl(request)
+
+
+@app.get("/api/admin/prompts/{name}")
+async def admin_get_prompt(request: Request, name: str):
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+    return await _get_prompt_impl(request, name)
+
+
+@app.post("/api/admin/prompts/{name}/versions")
+async def admin_create_prompt_version(request: Request, name: str):
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+    return await _create_prompt_version_impl(request, name)
+
+
+@app.post("/api/admin/prompts/{name}/promote")
+async def admin_promote_prompt(request: Request, name: str):
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+    return await _promote_prompt_impl(request, name)
+
+
+@app.get("/api/eval/prompts")
+async def eval_list_prompts(request: Request):
+    _require_eval_hooks(request)
+    return await _list_prompts_impl(request)
+
+
+@app.post("/api/eval/prompts")
+async def eval_create_prompt(request: Request):
+    _require_eval_hooks(request)
+    return await _create_prompt_impl(request)
+
+
+@app.get("/api/eval/prompts/{name}")
+async def eval_get_prompt(request: Request, name: str):
+    _require_eval_hooks(request)
+    return await _get_prompt_impl(request, name)
+
+
+@app.post("/api/eval/prompts/{name}/versions")
+async def eval_create_prompt_version(request: Request, name: str):
+    _require_eval_hooks(request)
+    return await _create_prompt_version_impl(request, name)
+
+
+@app.post("/api/eval/prompts/{name}/promote")
+async def eval_promote_prompt(request: Request, name: str):
+    _require_eval_hooks(request)
+    return await _promote_prompt_impl(request, name)
+
+
 @app.put("/api/eval/policy")
 async def upsert_eval_policy(request: Request) -> JSONResponse:
     _require_eval_hooks(request)
@@ -807,6 +1155,8 @@ async def list_eval_traces(
             outcome,
             requested_model,
             policy_name,
+            prompt_name,
+            prompt_version,
             provider,
             model_id,
             cache_status,
@@ -846,6 +1196,8 @@ async def list_eval_traces(
                 "outcome": row["outcome"],
                 "requested_model": row["requested_model"],
                 "policy_name": row["policy_name"],
+                "prompt_name": row["prompt_name"],
+                "prompt_version": int(row["prompt_version"]) if row["prompt_version"] is not None else None,
                 "provider": row["provider"],
                 "model_id": row["model_id"],
                 "cache_status": row["cache_status"],

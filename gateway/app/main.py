@@ -41,6 +41,13 @@ from app.moderation import (
     rolling_window_tail_size,
     safe_check_non_stream,
 )
+from app.prompts import (
+    InvalidPromptReferenceError,
+    MissingPromptVariableError,
+    PromptNotFoundError,
+    PromptRegistryClient,
+    parse_prompt_reference,
+)
 from app.resilience import (
     CircuitBreakerStore,
     LatencyTracker,
@@ -241,6 +248,7 @@ async def lifespan(app: FastAPI):
         similarity_threshold=settings.cache_similarity_threshold,
     )
     app.state.redis = Redis.from_url(settings.redis_url, decode_responses=True)
+    app.state.prompts = PromptRegistryClient(app.state.db_pool, app.state.redis)
     app.state.tracer = TraceEmitter(
         app.state.redis,
         enabled=settings.traces_enabled,
@@ -836,6 +844,44 @@ async def chat_completions(request: Request):
     # Streaming requests pass through without JSON-schema buffering/validation.
     active_json_schema = json_schema if not raw_stream else None
 
+    # Resolve optional Tomato prompt registry reference and ALWAYS strip tomato_prompt before upstream/cache.
+    resolved_prompt_name: str | None = None
+    resolved_prompt_version: int | None = None
+    rendered_prompt_text: str | None = None
+    try:
+        prompt_ref = parse_prompt_reference(
+            payload,
+            request.headers.get("x-tomato-prompt"),
+            request.headers.get("x-tomato-prompt-version"),
+        )
+    except InvalidPromptReferenceError as exc:
+        return _with_headers(
+            openai_error(400, str(exc), error_type="invalid_request_error", param="tomato_prompt", code="invalid_prompt_reference"),
+            _tomato_headers(trace_id),
+        )
+    if "tomato_prompt" in payload:
+        payload = {k: v for k, v in payload.items() if k != "tomato_prompt"}
+    if prompt_ref is not None:
+        try:
+            prompt_rec, rendered_prompt_text = await request.app.state.prompts.resolve(prompt_ref)
+        except PromptNotFoundError as exc:
+            return _with_headers(
+                openai_error(404, str(exc), error_type="invalid_request_error", param="tomato_prompt", code="prompt_not_found"),
+                _tomato_headers(trace_id),
+            )
+        except MissingPromptVariableError as exc:
+            return _with_headers(
+                openai_error(400, str(exc), error_type="invalid_request_error", param="tomato_prompt", code="missing_prompt_variable"),
+                _tomato_headers(trace_id),
+            )
+        resolved_prompt_name = prompt_rec.prompt_name
+        resolved_prompt_version = prompt_rec.version
+        orig_msgs = payload.get("messages")
+        new_msgs = [{"role": "system", "content": rendered_prompt_text}]
+        if isinstance(orig_msgs, list):
+            new_msgs.extend(orig_msgs)
+        payload = {**payload, "messages": new_msgs}
+
     guardrail_mode = team.output_guardrail_mode
     guardrail_active = guardrail_mode != "off"
     if raw_stream and guardrail_mode == "redact":
@@ -1085,7 +1131,12 @@ async def chat_completions(request: Request):
         passthrough_headers=passthrough_headers,
     )
     cache: ResponseCache = request.app.state.cache
-    scope_hash = compute_scope_hash(requested_model, candidates, payload)
+    prompt_scope = (
+        (resolved_prompt_name, resolved_prompt_version, rendered_prompt_text)
+        if resolved_prompt_name is not None and resolved_prompt_version is not None and rendered_prompt_text is not None
+        else None
+    )
+    scope_hash = compute_scope_hash(requested_model, candidates, payload, prompt_scope=prompt_scope)
     cache_key = compute_cache_key(team_id, scope_hash, payload.get("messages"))
 
     # Atomically reserve estimated INR and token budgets in ONE SQL UPDATE before cache/provider calls.

@@ -117,6 +117,14 @@ def parse_trace_event(fields: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(redacted_counts, dict):
         redacted_counts = {}
 
+    raw_pv = data.get("prompt_version")
+    prompt_version: int | None = None
+    if raw_pv is not None and not isinstance(raw_pv, bool):
+        try:
+            prompt_version = int(raw_pv)
+        except (TypeError, ValueError):
+            prompt_version = None
+
     return {
         "trace_id": trace_id.strip(),
         "team_id": team_id,
@@ -124,6 +132,8 @@ def parse_trace_event(fields: dict[str, Any]) -> dict[str, Any]:
         "outcome": outcome.strip(),
         "requested_model": data.get("requested_model") if isinstance(data.get("requested_model"), str) else None,
         "policy_name": data.get("policy_name") if isinstance(data.get("policy_name"), str) else None,
+        "prompt_name": data.get("prompt_name") if isinstance(data.get("prompt_name"), str) else None,
+        "prompt_version": prompt_version,
         "provider": data.get("provider") if isinstance(data.get("provider"), str) else None,
         "model_id": data.get("model_id") if isinstance(data.get("model_id"), str) else None,
         "cache_status": str(data.get("cache_status") or "MISS"),
@@ -155,6 +165,8 @@ async def insert_trace(db_pool: Any, row: dict[str, Any]) -> None:
                 outcome,
                 requested_model,
                 policy_name,
+                prompt_name,
+                prompt_version,
                 provider,
                 model_id,
                 cache_status,
@@ -176,7 +188,7 @@ async def insert_trace(db_pool: Any, row: dict[str, Any]) -> None:
             VALUES (
                 $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                 $11, $12, $13, $14, $15, $16, $17, $18, $19, $20,
-                $21, $22::jsonb, $23
+                $21, $22, $23, $24::jsonb, $25
             )
             ON CONFLICT (trace_id) DO NOTHING
             """,
@@ -186,6 +198,8 @@ async def insert_trace(db_pool: Any, row: dict[str, Any]) -> None:
             row["outcome"],
             row["requested_model"],
             row["policy_name"],
+            row["prompt_name"],
+            row["prompt_version"],
             row["provider"],
             row["model_id"],
             row["cache_status"],
