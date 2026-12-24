@@ -16,7 +16,7 @@ for _p in (ROOT_DIR, GATEWAY_DIR):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from app.cache import GeminiEmbedder, LocalHashEmbedder, build_embedder  # noqa: E402
+from app.cache import GeminiEmbedder, LocalHashEmbedder, build_embedder, compute_scope_hash  # noqa: E402
 
 BASE_URL = os.getenv("TOMATO_BASE_URL", "http://127.0.0.1:8080")
 ADMIN_KEY = os.getenv("TOMATO_ADMIN_KEY", "mock-admin-key-not-for-prod")
@@ -258,3 +258,11 @@ def test_runtime_cache_hit_rate_metric_exact_and_bypass():
 def test_eval_cache_stats_returns_404_when_disabled():
     r = httpx.get(f"{BASE_URL}/api/eval/cache/stats", timeout=5.0)
     assert r.status_code == 404
+
+
+def test_scope_hash_entity_guard_unit():
+    p1 = {"messages": [{"role": "user", "content": "Track order ORD-1001"}]}
+    p2 = {"messages": [{"role": "user", "content": "Check status of order ORD-1001"}]}
+    p3 = {"messages": [{"role": "user", "content": "Track order ORD-9999"}]}
+    assert compute_scope_hash("auto", [], p1) == compute_scope_hash("auto", [], p2)
+    assert compute_scope_hash("auto", [], p1) != compute_scope_hash("auto", [], p3)

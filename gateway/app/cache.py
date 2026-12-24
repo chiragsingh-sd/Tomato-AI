@@ -24,6 +24,7 @@ EXPECTED_EMBEDDING_DIM = 768
 MAX_PGVECTOR_HNSW_DIM = 2000
 _ALLOWED_BYPASS_TOKENS = frozenset({"no-cache", "no-store"})
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
+_ENTITY_TOKEN_RE = re.compile(r"\b[a-z0-9_-]*\d[a-z0-9_-]*\b")
 _SCOPE_PARAM_KEYS = (
     "temperature",
     "max_tokens",
@@ -323,6 +324,14 @@ def has_tool_calls(response_body: dict[str, Any]) -> bool:
     return False
 
 
+def extract_entity_tokens(messages: Any) -> list[str]:
+    """Extract sorted unique alphanumeric/numeric IDs (e.g. ORD-1001) so changed IDs never semantic-hit."""
+    text = normalize_messages_text(messages).lower()
+    if not text:
+        return []
+    return sorted(set(_ENTITY_TOKEN_RE.findall(text)))
+
+
 def compute_scope_hash(
     requested_model: str,
     candidates: Sequence[Candidate],
@@ -330,7 +339,7 @@ def compute_scope_hash(
     *,
     prompt_scope: tuple[str, int, str] | None = None,
 ) -> str:
-    """Hash resolved candidate chain + request model + generation parameters + optional prompt version."""
+    """Hash resolved candidate chain + request model + generation parameters + optional prompt + entity IDs."""
     scope_obj: dict[str, Any] = {
         "candidates": [[c.provider.name, c.model] for c in candidates],
         "requested_model": requested_model,
@@ -338,6 +347,9 @@ def compute_scope_hash(
     for key in _SCOPE_PARAM_KEYS:
         if key in payload and payload[key] is not None:
             scope_obj[key] = payload[key]
+    entities = extract_entity_tokens(payload.get("messages"))
+    if entities:
+        scope_obj["entities"] = entities
     if prompt_scope is not None:
         p_name, p_ver, p_rendered = prompt_scope
         scope_obj["prompt"] = [
