@@ -19,6 +19,7 @@ evals/reports/
 # Local brief and planning docs (not committed)
 BRIEF.local.md
 PLAN.local.md
+REVIEW_PACK.local.md
 
 # OS / Editor
 .DS_Store
