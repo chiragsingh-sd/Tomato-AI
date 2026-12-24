@@ -67,6 +67,11 @@ def _require_eval_hooks(request: Request) -> None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
 
 
+def _require_test_eval_routes(request: Request) -> None:
+    if not request.app.state.settings.test_eval_routes_enabled:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+
+
 def _require_admin_auth(request: Request) -> JSONResponse | None:
     configured = request.app.state.settings.admin_api_key.strip()
     if not configured:
@@ -261,7 +266,7 @@ async def create_eval_team(request: Request) -> JSONResponse:
 
 @app.get("/api/eval/team/{team_id}/usage")
 async def get_eval_team_usage(team_id: int, request: Request) -> JSONResponse:
-    _require_eval_hooks(request)
+    _require_test_eval_routes(request)
     async with request.app.state.db_pool.acquire() as conn:
         team_row = await conn.fetchrow(
             """
@@ -954,31 +959,31 @@ async def admin_promote_prompt(request: Request, name: str):
 
 @app.get("/api/eval/prompts")
 async def eval_list_prompts(request: Request):
-    _require_eval_hooks(request)
+    _require_test_eval_routes(request)
     return await _list_prompts_impl(request)
 
 
 @app.post("/api/eval/prompts")
 async def eval_create_prompt(request: Request):
-    _require_eval_hooks(request)
+    _require_test_eval_routes(request)
     return await _create_prompt_impl(request)
 
 
 @app.get("/api/eval/prompts/{name}")
 async def eval_get_prompt(request: Request, name: str):
-    _require_eval_hooks(request)
+    _require_test_eval_routes(request)
     return await _get_prompt_impl(request, name)
 
 
 @app.post("/api/eval/prompts/{name}/versions")
 async def eval_create_prompt_version(request: Request, name: str):
-    _require_eval_hooks(request)
+    _require_test_eval_routes(request)
     return await _create_prompt_version_impl(request, name)
 
 
 @app.post("/api/eval/prompts/{name}/promote")
 async def eval_promote_prompt(request: Request, name: str):
-    _require_eval_hooks(request)
+    _require_test_eval_routes(request)
     return await _promote_prompt_impl(request, name)
 
 
@@ -1252,19 +1257,19 @@ async def admin_get_eval_run(request: Request, run_id: str):
 
 @app.post("/api/eval/runs", status_code=202)
 async def eval_create_run(request: Request):
-    _require_eval_hooks(request)
+    _require_test_eval_routes(request)
     return await _create_eval_run_impl(request)
 
 
 @app.get("/api/eval/runs")
 async def eval_list_runs(request: Request, limit: int = 25):
-    _require_eval_hooks(request)
+    _require_test_eval_routes(request)
     return await _list_eval_runs_impl(request, limit=limit)
 
 
 @app.get("/api/eval/runs/{run_id}")
 async def eval_get_run(request: Request, run_id: str):
-    _require_eval_hooks(request)
+    _require_test_eval_routes(request)
     return await _get_eval_run_impl(request, run_id)
 
 
@@ -1556,14 +1561,14 @@ async def eval_metrics_overview(
     team_id: int | None = None,
     window_hours: int = 24,
 ):
-    _require_eval_hooks(request)
+    _require_test_eval_routes(request)
     async with request.app.state.db_pool.acquire() as conn:
         return JSONResponse(content=await _compute_metrics_overview(conn, team_id=team_id, window_hours=window_hours))
 
 
 @app.put("/api/eval/policy")
 async def upsert_eval_policy(request: Request) -> JSONResponse:
-    _require_eval_hooks(request)
+    _require_test_eval_routes(request)
 
     raw_body = await request.body()
     try:
@@ -1638,7 +1643,7 @@ async def list_eval_providers(request: Request) -> dict[str, list[str]]:
 
 @app.get("/api/eval/providers/health")
 async def get_providers_health(request: Request) -> dict[str, dict]:
-    _require_eval_hooks(request)
+    _require_test_eval_routes(request)
     redis: Redis = request.app.state.redis
     now = time.time()
     result: dict[str, dict] = {}
@@ -1668,7 +1673,7 @@ async def get_providers_health(request: Request) -> dict[str, dict]:
 
 @app.post("/api/eval/providers/health/reset")
 async def reset_providers_health(request: Request) -> dict[str, str]:
-    _require_eval_hooks(request)
+    _require_test_eval_routes(request)
     redis: Redis = request.app.state.redis
     keys_to_delete: list[str] = []
     for p in request.app.state.providers:
@@ -1693,7 +1698,7 @@ async def reset_providers_health(request: Request) -> dict[str, str]:
 
 @app.delete("/api/eval/cache")
 async def clear_eval_cache(request: Request) -> dict[str, str]:
-    _require_eval_hooks(request)
+    _require_test_eval_routes(request)
     async with request.app.state.db_pool.acquire() as conn:
         await conn.execute("DELETE FROM response_cache")
     logger.info("eval.cache.cleared")
@@ -1706,7 +1711,7 @@ async def get_eval_cache_stats(
     team_id: int | None = None,
     window_hours: int = 24,
 ) -> dict:
-    _require_eval_hooks(request)
+    _require_test_eval_routes(request)
     async with request.app.state.db_pool.acquire() as conn:
         return await _compute_cache_stats(conn, team_id=team_id, window_hours=window_hours)
 
@@ -1718,7 +1723,7 @@ async def list_eval_traces(
     trace_id: str | None = None,
     limit: int = 50,
 ) -> dict[str, list[dict]]:
-    _require_eval_hooks(request)
+    _require_test_eval_routes(request)
     clamped_limit = max(1, min(100, int(limit)))
     clauses: list[str] = []
     params: list = []
@@ -1805,7 +1810,7 @@ async def list_eval_traces(
 
 @app.delete("/api/eval/traces")
 async def clear_eval_traces(request: Request) -> dict[str, str]:
-    _require_eval_hooks(request)
+    _require_test_eval_routes(request)
     async with request.app.state.db_pool.acquire() as conn:
         await conn.execute("DELETE FROM request_traces")
     logger.info("eval.traces.cleared")

@@ -17,11 +17,12 @@ services:
   gateway:
     environment:
       ALLOW_MOCK_HEADERS: "false"
-      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-gemini}
+      EMBEDDING_PROVIDER: "gemini"
 
   control-plane:
     environment:
-      EVAL_HOOKS_ENABLED: ${EVAL_HOOKS_ENABLED:-false}
+      EVAL_HOOKS_ENABLED: "true"
+      TEST_EVAL_ROUTES_ENABLED: "false"
       ADMIN_API_KEY: ${ADMIN_API_KEY:?Set a strong ADMIN_API_KEY for /api/admin/* and /dashboard}
 
 volumes:

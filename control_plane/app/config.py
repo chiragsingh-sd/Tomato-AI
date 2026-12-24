@@ -9,6 +9,7 @@ class Settings(BaseSettings):
     database_url: str
     redis_url: str = "redis://redis:6379/0"
     eval_hooks_enabled: bool = False
+    test_eval_routes_enabled: bool = False
     admin_api_key: str = ""
     eval_team_default_rpm: int = 30
     eval_team_max_rpm: int = 120

@@ -30,6 +30,7 @@ services:
   control-plane:
     environment:
       ADMIN_API_KEY: ${ADMIN_API_KEY:-mock-admin-key-not-for-prod}
+      TEST_EVAL_ROUTES_ENABLED: "true"
       PROVIDERS_CONFIG: '[{"name":"mock-a","url":"http://mock-a:8001/v1","default_model":"mock-a-model"},{"name":"mock-b","url":"http://mock-b:8002/v1","default_model":"mock-b-model"}]'
 
   mock-a:

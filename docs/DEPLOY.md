@@ -28,12 +28,13 @@ cp .env.example .env
 Edit `.env` and set:
 - `TOMATO_DOMAIN=<your-label>.<region>.cloudapp.azure.com`
 - `POSTGRES_PASSWORD=<strong-random-password>`
-- `ADMIN_API_KEY=<strong-random-admin-token>` (required for `/api/admin/*` and `/dashboard`)
+- `ADMIN_API_KEY=$(openssl rand -hex 32)` (required for `/api/admin/*` and `/dashboard`)
 - `GROQ_API_KEY=<your-groq-key>`
 - `GEMINI_API_KEY=<your-gemini-key>`
 - `EMBEDDING_PROVIDER=gemini`
 - `ALLOW_MOCK_HEADERS=false`
-- `EVAL_HOOKS_ENABLED=false` (set `true` only if running automated reviewer eval hooks)
+- `EVAL_HOOKS_ENABLED=true` (exposes ONLY the 2 brief hooks: `POST /api/eval/team` and `GET /api/eval/providers`)
+- `TEST_EVAL_ROUTES_ENABLED=false` (keeps all 16 test-only `/api/eval/*` routes disabled -> `404`)
 
 ## 4. Start Production Stack
 ```bash
