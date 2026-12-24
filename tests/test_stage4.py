@@ -364,11 +364,11 @@ def test_limits_unit_checks_and_rpm_redis_fail_open():
         with pytest.raises(ValueError):
             parse_usd_to_inr_rate(bad)
 
-    # Blocked topics edge cases
+    # Blocked topics edge cases (Step 5: checks user, system, and developer roles)
     assert find_blocked_topic(
         [{"role": "system", "content": "crypto rules"}, {"role": "user", "content": "hello"}],
         ["crypto"],
-    ) is None
+    ) == "crypto"
     assert find_blocked_topic(
         [{"role": "user", "content": "learn c++ now"}],
         ["   ", "c++"],
