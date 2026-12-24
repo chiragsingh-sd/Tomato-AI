@@ -95,7 +95,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             self._api_key = key
 
         timeout = httpx.Timeout(timeout_seconds, connect=connect_timeout_seconds)
-        limits = httpx.Limits(max_connections=100, max_keepalive_connections=20)
+        limits = httpx.Limits(max_connections=200, max_keepalive_connections=100)
         # Trailing slash + relative "chat/completions" preserves base paths such as
         # Groq (/openai/v1/), Gemini (/v1beta/openai/), and mocks (/v1/).
         base_url = f"{provider.url.rstrip('/')}/"
