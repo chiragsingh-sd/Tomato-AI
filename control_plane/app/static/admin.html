@@ -1,0 +1,393 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Tomato AI — Admin</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #ef4444;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 20px;
+      line-height: 1.45;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 20px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+    }
+    h1 { margin: 0; font-size: 1.35rem; }
+    h2 { margin: 0 0 12px 0; font-size: 1.05rem; }
+    a { color: #93c5fd; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    .grid { display: grid; grid-template-columns: 1fr; gap: 18px; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+    }
+    input, select, textarea {
+      background: #0f172a;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 10px;
+      font-size: 0.9rem;
+    }
+    button {
+      background: var(--accent);
+      color: #fff;
+      border: 0;
+      border-radius: 6px;
+      padding: 7px 12px;
+      font-size: 0.88rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.secondary { background: #334155; }
+    button.small { padding: 4px 9px; font-size: 0.8rem; }
+    table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 0.86rem; }
+    th, td {
+      text-align: left;
+      padding: 8px 6px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th { color: var(--muted); font-weight: 600; }
+    .muted { color: var(--muted); font-size: 0.85rem; }
+    .status {
+      padding: 8px 12px;
+      border-radius: 6px;
+      margin-bottom: 14px;
+      background: #172554;
+      border: 1px solid #1d4ed8;
+      display: none;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.85rem;
+      word-break: break-all;
+    }
+    .status.err { background: #450a0a; border-color: #b91c1c; }
+    .badge {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 0.75rem;
+      background: #334155;
+    }
+    .badge.ok { background: #14532d; color: #bbf7d0; }
+    .badge.revoked { background: #7f1d1d; color: #fecaca; }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.82rem; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="row">
+      <h1>Tomato AI Admin</h1>
+      <a href="/dashboard">Observability Dashboard &rarr;</a>
+    </div>
+    <div class="row">
+      <input id="adminKey" type="password" placeholder="X-Admin-Key" size="28" />
+      <button onclick="loadAll()">Connect / Refresh</button>
+    </div>
+  </header>
+
+  <div id="statusBox" class="status"></div>
+
+  <div class="grid">
+    <section class="card">
+      <h2>1. Teams &amp; Budgets</h2>
+      <div class="row" style="margin-bottom: 10px;">
+        <input id="newTeamRpm" type="number" placeholder="RPM" value="60" style="width:90px" />
+        <input id="newTeamBudget" type="number" step="0.01" placeholder="Budget INR" value="100" style="width:120px" />
+        <input id="newTeamTokens" type="number" placeholder="Token budget (opt)" style="width:150px" />
+        <input id="newTeamPolicy" placeholder="Policy (opt)" style="width:130px" />
+        <button onclick="createTeam()">Create Team</button>
+      </div>
+
+      <div class="row" style="margin-bottom: 8px;">
+        <span class="muted">Update team:</span>
+        <input id="editTeamId" type="number" placeholder="Team ID" style="width:90px" />
+        <input id="editTeamRpm" type="number" placeholder="New RPM" style="width:100px" />
+        <input id="editTeamBudget" type="number" step="0.01" placeholder="New Budget INR" style="width:135px" />
+        <input id="editTeamTokens" type="number" placeholder="New Token Budget" style="width:145px" />
+        <input id="editTeamPolicy" placeholder="New Policy" style="width:130px" />
+        <button class="secondary" onclick="updateTeam()">Update Team</button>
+      </div>
+
+      <table>
+        <thead>
+          <tr>
+            <th>ID</th><th>RPM</th><th>INR (Spent / Cap)</th>
+            <th>Tokens (Used / Cap)</th><th>Policy</th><th>Active Keys</th><th>Actions</th>
+          </tr>
+        </thead>
+        <tbody id="teamsBody"></tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>2. API Keys <span id="selectedTeamLabel" class="muted"></span></h2>
+      <div class="row" style="margin-bottom: 10px;">
+        <input id="keyTeamId" type="number" placeholder="Team ID" style="width:100px" />
+        <input id="newKeyLabel" placeholder="Key label (e.g. prod-worker)" />
+        <button class="secondary" onclick="loadKeys()">Load Keys</button>
+        <button onclick="createKey()">Create Key</button>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>Key ID</th><th>Prefix</th><th>Label</th><th>Status</th><th>Created</th><th>Actions</th>
+          </tr>
+        </thead>
+        <tbody id="keysBody"></tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>3. Routing Policies</h2>
+      <div class="row" style="margin-bottom: 10px;">
+        <input id="polName" placeholder="Policy name (e.g. support-fast)" />
+        <select id="polStrategy">
+          <option value="manual">manual</option>
+          <option value="cheapest">cheapest</option>
+          <option value="fastest">fastest</option>
+          <option value="best_quality">best_quality</option>
+        </select>
+        <input id="polCandidates" placeholder='Candidates JSON e.g. [{"provider":"mock-a","model":"mock-a-model"}]' size="46" />
+        <input id="polDesc" placeholder="Description" />
+        <button onclick="savePolicy()">Save Policy</button>
+      </div>
+      <div id="providersHint" class="muted"></div>
+      <table>
+        <thead>
+          <tr><th>Name</th><th>Strategy</th><th>Candidates</th><th>Description</th></tr>
+        </thead>
+        <tbody id="policiesBody"></tbody>
+      </table>
+    </section>
+  </div>
+
+  <script>
+    const keyInput = document.getElementById("adminKey");
+    keyInput.value = sessionStorage.getItem("tomato_admin_key") || "";
+    keyInput.addEventListener("input", () => sessionStorage.setItem("tomato_admin_key", keyInput.value));
+
+    function showStatus(msg, isErr = false) {
+      const box = document.getElementById("statusBox");
+      box.textContent = msg;
+      box.className = isErr ? "status err" : "status";
+      box.style.display = "block";
+    }
+
+    async function api(path, opts = {}) {
+      const headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
+      if (keyInput.value.trim()) headers["X-Admin-Key"] = keyInput.value.trim();
+      const res = await fetch(path, Object.assign({}, opts, { headers }));
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(`${res.status}: ${data.detail || JSON.stringify(data)}`);
+      return data;
+    }
+
+    async function loadAll() {
+      try {
+        await Promise.all([loadTeams(), loadPolicies()]);
+        showStatus("Loaded teams and routing policies.");
+      } catch (e) {
+        showStatus(e.message, true);
+      }
+    }
+
+    async function loadTeams() {
+      const data = await api("/api/admin/teams");
+      const tbody = document.getElementById("teamsBody");
+      tbody.innerHTML = "";
+      for (const t of data.teams) {
+        const tr = document.createElement("tr");
+        tr.innerHTML = `
+          <td>${t.id}</td>
+          <td>${t.rpm ?? "unlimited"}</td>
+          <td>${t.spent_inr.toFixed(4)} / ${t.budget_inr !== null ? t.budget_inr.toFixed(2) : "unlimited"}</td>
+          <td>${t.tokens_used} / ${t.token_budget ?? "unlimited"}</td>
+          <td><code>${escapeHtml(t.routing_policy || "-")}</code></td>
+          <td>${t.active_key_count}</td>
+          <td>
+            <button class="small secondary" onclick="selectTeam(${t.id})">Manage Keys / Edit</button>
+          </td>
+        `;
+        tbody.appendChild(tr);
+      }
+    }
+
+    function selectTeam(id) {
+      document.getElementById("editTeamId").value = id;
+      document.getElementById("keyTeamId").value = id;
+      loadKeys();
+    }
+
+    async function createTeam() {
+      try {
+        const body = {
+          rpm: Number(document.getElementById("newTeamRpm").value || 60),
+          budget_inr: Number(document.getElementById("newTeamBudget").value || 100),
+        };
+        const tok = document.getElementById("newTeamTokens").value.trim();
+        if (tok) body.token_budget = Number(tok);
+        const pol = document.getElementById("newTeamPolicy").value.trim();
+        if (pol) body.routing_policy = pol;
+        const data = await api("/api/admin/teams", { method: "POST", body: JSON.stringify(body) });
+        showStatus(`Created team #${data.team_id}. Copy API key now: ${data.api_key}`);
+        await loadTeams();
+        selectTeam(data.team_id);
+      } catch (e) {
+        showStatus(e.message, true);
+      }
+    }
+
+    async function updateTeam() {
+      try {
+        const id = Number(document.getElementById("editTeamId").value);
+        if (!id) throw new Error("Enter Team ID to update");
+        const body = {};
+        const rpm = document.getElementById("editTeamRpm").value.trim();
+        const b = document.getElementById("editTeamBudget").value.trim();
+        const t = document.getElementById("editTeamTokens").value.trim();
+        const p = document.getElementById("editTeamPolicy").value.trim();
+        if (rpm) body.rpm = Number(rpm);
+        if (b) body.budget_inr = Number(b);
+        if (t) body.token_budget = Number(t);
+        if (p) body.routing_policy = p;
+        await api(`/api/admin/teams/${id}`, { method: "PATCH", body: JSON.stringify(body) });
+        showStatus(`Updated team #${id}.`);
+        await loadTeams();
+      } catch (e) {
+        showStatus(e.message, true);
+      }
+    }
+
+    async function loadKeys() {
+      try {
+        const id = Number(document.getElementById("keyTeamId").value);
+        if (!id) return;
+        document.getElementById("selectedTeamLabel").textContent = `(Team #${id})`;
+        const data = await api(`/api/admin/teams/${id}/keys`);
+        const tbody = document.getElementById("keysBody");
+        tbody.innerHTML = "";
+        for (const k of data.keys) {
+          const tr = document.createElement("tr");
+          tr.innerHTML = `
+            <td>${k.id}</td>
+            <td><code>${escapeHtml(k.key_prefix)}</code></td>
+            <td>${escapeHtml(k.label || "-")}</td>
+            <td><span class="badge ${k.active ? "ok" : "revoked"}">${k.active ? "active" : "revoked"}</span></td>
+            <td>${escapeHtml(k.created_at || "")}</td>
+            <td>
+              ${k.active ? `<button class="small secondary" onclick="rotateKey(${id}, ${k.id})">Rotate</button>
+              <button class="small" onclick="revokeKey(${id}, ${k.id})">Revoke</button>` : ""}
+            </td>
+          `;
+          tbody.appendChild(tr);
+        }
+      } catch (e) {
+        showStatus(e.message, true);
+      }
+    }
+
+    async function createKey() {
+      try {
+        const id = Number(document.getElementById("keyTeamId").value);
+        const label = document.getElementById("newKeyLabel").value.trim() || null;
+        const data = await api(`/api/admin/teams/${id}/keys`, {
+          method: "POST",
+          body: JSON.stringify({ label }),
+        });
+        showStatus(`Created key #${data.key_id}. Copy now: ${data.api_key}`);
+        await Promise.all([loadKeys(), loadTeams()]);
+      } catch (e) {
+        showStatus(e.message, true);
+      }
+    }
+
+    async function rotateKey(teamId, keyId) {
+      try {
+        const data = await api(`/api/admin/teams/${teamId}/keys/${keyId}/rotate`, { method: "POST" });
+        showStatus(`Rotated key #${keyId} -> #${data.key_id}. Copy new key: ${data.api_key}`);
+        await Promise.all([loadKeys(), loadTeams()]);
+      } catch (e) {
+        showStatus(e.message, true);
+      }
+    }
+
+    async function revokeKey(teamId, keyId) {
+      try {
+        await api(`/api/admin/teams/${teamId}/keys/${keyId}`, { method: "DELETE" });
+        showStatus(`Revoked key #${keyId}.`);
+        await Promise.all([loadKeys(), loadTeams()]);
+      } catch (e) {
+        showStatus(e.message, true);
+      }
+    }
+
+    async function loadPolicies() {
+      const data = await api("/api/admin/policies");
+      document.getElementById("providersHint").textContent =
+        "Configured providers: " + data.providers.map(p => `${p.name} (${p.models.join(", ")})`).join(" | ");
+      const tbody = document.getElementById("policiesBody");
+      tbody.innerHTML = "";
+      for (const p of data.policies) {
+        const tr = document.createElement("tr");
+        tr.innerHTML = `
+          <td><code>${escapeHtml(p.name)}</code></td>
+          <td>${escapeHtml(p.strategy)}</td>
+          <td><code>${escapeHtml(JSON.stringify(p.candidates))}</code></td>
+          <td>${escapeHtml(p.description || "")}</td>
+        `;
+        tbody.appendChild(tr);
+      }
+    }
+
+    async function savePolicy() {
+      try {
+        const rawCands = document.getElementById("polCandidates").value.trim();
+        const candidates = rawCands ? JSON.parse(rawCands) : [];
+        const body = {
+          name: document.getElementById("polName").value.trim(),
+          strategy: document.getElementById("polStrategy").value,
+          candidates,
+          description: document.getElementById("polDesc").value.trim(),
+        };
+        await api("/api/admin/policies", { method: "PUT", body: JSON.stringify(body) });
+        showStatus(`Saved policy '${body.name}'.`);
+        await loadPolicies();
+      } catch (e) {
+        showStatus(e.message, true);
+      }
+    }
+
+    function escapeHtml(str) {
+      return String(str).replace(/[&<>"']/g, c => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[c]));
+    }
+  </script>
+</body>
+</html>

@@ -13,6 +13,10 @@
         reverse_proxy control-plane:8000
     }
 
+    handle /admin* {
+        reverse_proxy control-plane:8000
+    }
+
     handle /mcp* {
         reverse_proxy mcp:8000
     }

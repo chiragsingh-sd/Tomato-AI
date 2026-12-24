@@ -54,6 +54,23 @@ class EvalPolicyRequest(BaseModel):
     description: str = ""
 
 
+class AdminTeamCreateRequest(BaseModel):
+    rpm: int = Field(default=60, ge=1, le=1_000_000)
+    budget_inr: float = Field(default=100.0, ge=0, le=9_999_999_999.99, allow_inf_nan=False)
+    token_budget: int | None = Field(default=None, ge=0, le=1_000_000_000)
+    routing_policy: str | None = None
+    blocked_topics: list[str] = Field(default_factory=list)
+
+
+class AdminTeamUpdateRequest(BaseModel):
+    rpm: int | None = Field(default=None, ge=1, le=1_000_000)
+    budget_inr: float | None = Field(default=None, ge=0, le=9_999_999_999.99, allow_inf_nan=False)
+    token_budget: int | None = Field(default=None, ge=0, le=1_000_000_000)
+    clear_token_budget: bool = False
+    routing_policy: str | None = None
+    blocked_topics: list[str] | None = None
+
+
 def _sanitized_validation_response(exc: ValidationError) -> JSONResponse:
     sanitized_errors = [
         {k: v for k, v in err.items() if k != "input"}
@@ -1274,11 +1291,296 @@ async def eval_get_run(request: Request, run_id: str):
 
 
 _DASHBOARD_HTML_PATH = Path(__file__).resolve().parent / "static" / "dashboard.html"
+_ADMIN_HTML_PATH = Path(__file__).resolve().parent / "static" / "admin.html"
 
 
 @app.get("/dashboard")
 async def serve_dashboard():
     return FileResponse(_DASHBOARD_HTML_PATH, media_type="text/html; charset=utf-8")
+
+
+@app.get("/admin")
+async def serve_admin():
+    return FileResponse(_ADMIN_HTML_PATH, media_type="text/html; charset=utf-8")
+
+
+@app.get("/api/admin/teams")
+async def admin_list_teams(request: Request, limit: int = 100) -> JSONResponse:
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+    clamped = max(1, min(200, int(limit)))
+    async with request.app.state.db_pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT t.id, t.rpm, t.budget_inr, t.spent_inr,
+                   t.token_budget, t.tokens_used, t.routing_policy,
+                   t.blocked_topics, t.output_guardrail_mode, t.created_at,
+                   COUNT(k.id) FILTER (WHERE k.revoked_at IS NULL) AS active_key_count
+            FROM teams t
+            LEFT JOIN api_keys k ON k.team_id = t.id
+            GROUP BY t.id
+            ORDER BY t.id DESC
+            LIMIT $1
+            """,
+            clamped,
+        )
+    return JSONResponse(
+        content={
+            "teams": [
+                {
+                    "id": int(r["id"]),
+                    "rpm": int(r["rpm"]) if r["rpm"] is not None else None,
+                    "budget_inr": float(r["budget_inr"]) if r["budget_inr"] is not None else None,
+                    "spent_inr": float(r["spent_inr"] or 0),
+                    "token_budget": int(r["token_budget"]) if r["token_budget"] is not None else None,
+                    "tokens_used": int(r["tokens_used"] or 0),
+                    "routing_policy": r["routing_policy"],
+                    "blocked_topics": list(r["blocked_topics"] or []),
+                    "output_guardrail_mode": r["output_guardrail_mode"],
+                    "active_key_count": int(r["active_key_count"] or 0),
+                    "created_at": r["created_at"].isoformat() if r["created_at"] else None,
+                }
+                for r in rows
+            ]
+        }
+    )
+
+
+@app.post("/api/admin/teams", status_code=status.HTTP_201_CREATED)
+async def admin_create_team(request: Request) -> JSONResponse:
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+    raw_body = await request.body()
+    if raw_body.strip():
+        try:
+            payload = AdminTeamCreateRequest.model_validate_json(raw_body)
+        except ValidationError as exc:
+            return _sanitized_validation_response(exc)
+    else:
+        payload = AdminTeamCreateRequest()
+
+    normalized_policy = _normalize_policy_name(payload.routing_policy)
+    raw_key, key_prefix, key_hash = generate_api_key()
+    async with request.app.state.db_pool.acquire() as conn:
+        if normalized_policy is not None:
+            pol_exists = await conn.fetchval(
+                "SELECT 1 FROM routing_policies WHERE name = $1", normalized_policy
+            )
+            if not pol_exists:
+                return JSONResponse(
+                    status_code=400,
+                    content={"detail": f"Unknown routing policy '{normalized_policy}'."},
+                )
+        async with conn.transaction():
+            team_id = await conn.fetchval(
+                """
+                INSERT INTO teams (rpm, budget_inr, token_budget, routing_policy, blocked_topics)
+                VALUES ($1, $2, $3, $4, $5)
+                RETURNING id
+                """,
+                payload.rpm,
+                Decimal(f"{payload.budget_inr:.2f}"),
+                payload.token_budget,
+                normalized_policy,
+                payload.blocked_topics,
+            )
+            await conn.execute(
+                """
+                INSERT INTO api_keys (team_id, key_prefix, key_hash, label)
+                VALUES ($1, $2, $3, 'default')
+                """,
+                team_id,
+                key_prefix,
+                key_hash,
+            )
+    return JSONResponse(
+        status_code=status.HTTP_201_CREATED,
+        content={
+            "team_id": int(team_id),
+            "api_key": raw_key,
+            "key_prefix": key_prefix,
+        },
+    )
+
+
+@app.patch("/api/admin/teams/{team_id}")
+async def admin_update_team(team_id: int, request: Request) -> JSONResponse:
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+    try:
+        payload = AdminTeamUpdateRequest.model_validate_json(await request.body())
+    except ValidationError as exc:
+        return _sanitized_validation_response(exc)
+
+    async with request.app.state.db_pool.acquire() as conn:
+        row = await conn.fetchrow("SELECT id FROM teams WHERE id = $1", team_id)
+        if row is None:
+            return JSONResponse(status_code=404, content={"detail": "Team not found"})
+
+        updates: list[str] = []
+        args: list[object] = [team_id]
+        idx = 2
+
+        if payload.rpm is not None:
+            updates.append(f"rpm = ${idx}")
+            args.append(payload.rpm)
+            idx += 1
+        if payload.budget_inr is not None:
+            updates.append(f"budget_inr = ${idx}")
+            args.append(Decimal(f"{payload.budget_inr:.2f}"))
+            idx += 1
+        if payload.clear_token_budget:
+            updates.append("token_budget = NULL")
+        elif payload.token_budget is not None:
+            updates.append(f"token_budget = ${idx}")
+            args.append(payload.token_budget)
+            idx += 1
+        if payload.routing_policy is not None:
+            norm = _normalize_policy_name(payload.routing_policy)
+            if norm is None:
+                updates.append("routing_policy = NULL")
+            else:
+                pol_exists = await conn.fetchval(
+                    "SELECT 1 FROM routing_policies WHERE name = $1", norm
+                )
+                if not pol_exists:
+                    return JSONResponse(
+                        status_code=400,
+                        content={"detail": f"Unknown routing policy '{norm}'."},
+                    )
+                updates.append(f"routing_policy = ${idx}")
+                args.append(norm)
+                idx += 1
+        if payload.blocked_topics is not None:
+            updates.append(f"blocked_topics = ${idx}")
+            args.append(payload.blocked_topics)
+            idx += 1
+
+        if updates:
+            await conn.execute(
+                f"UPDATE teams SET {', '.join(updates)} WHERE id = $1",
+                *args,
+            )
+
+        updated = await conn.fetchrow(
+            """
+            SELECT id, rpm, budget_inr, spent_inr, token_budget, tokens_used,
+                   routing_policy, blocked_topics
+            FROM teams WHERE id = $1
+            """,
+            team_id,
+        )
+    return JSONResponse(
+        content={
+            "id": int(updated["id"]),
+            "rpm": int(updated["rpm"]) if updated["rpm"] is not None else None,
+            "budget_inr": float(updated["budget_inr"]) if updated["budget_inr"] is not None else None,
+            "spent_inr": float(updated["spent_inr"] or 0),
+            "token_budget": int(updated["token_budget"]) if updated["token_budget"] is not None else None,
+            "tokens_used": int(updated["tokens_used"] or 0),
+            "routing_policy": updated["routing_policy"],
+            "blocked_topics": list(updated["blocked_topics"] or []),
+        }
+    )
+
+
+@app.get("/api/admin/policies")
+async def admin_list_policies(request: Request) -> JSONResponse:
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+    async with request.app.state.db_pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT name, strategy, candidates, description, updated_at
+            FROM routing_policies
+            ORDER BY name ASC
+            """
+        )
+    policies = []
+    for r in rows:
+        cands = r["candidates"]
+        if isinstance(cands, str):
+            cands = json.loads(cands)
+        policies.append(
+            {
+                "name": r["name"],
+                "strategy": r["strategy"],
+                "candidates": cands or [],
+                "description": r["description"] or "",
+                "updated_at": r["updated_at"].isoformat() if r["updated_at"] else None,
+            }
+        )
+    return JSONResponse(
+        content={
+            "policies": policies,
+            "providers": [
+                {"name": p.name, "models": list(p.models), "default_model": p.default_model}
+                for p in request.app.state.providers
+            ],
+        }
+    )
+
+
+@app.put("/api/admin/policies")
+async def admin_upsert_policy(request: Request) -> JSONResponse:
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+    try:
+        payload = EvalPolicyRequest.model_validate_json(await request.body())
+    except ValidationError as exc:
+        return _sanitized_validation_response(exc)
+
+    providers_by_name = {p.name: p for p in request.app.state.providers}
+    if payload.strategy == "manual" and not payload.candidates:
+        return JSONResponse(
+            status_code=400,
+            content={"detail": "Manual routing policies must provide at least one candidate."},
+        )
+    for cand in payload.candidates:
+        provider = providers_by_name.get(cand.provider)
+        if provider is None:
+            return JSONResponse(
+                status_code=400,
+                content={"detail": f"Unknown provider '{cand.provider}'."},
+            )
+        if cand.model not in provider.models:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "detail": f"Model '{cand.model}' is not configured for provider '{cand.provider}'."
+                },
+            )
+
+    candidates_json = json.dumps([c.model_dump() for c in payload.candidates])
+    async with request.app.state.db_pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO routing_policies (name, strategy, candidates, description, updated_at)
+            VALUES ($1, $2, $3::jsonb, $4, NOW())
+            ON CONFLICT (name) DO UPDATE SET
+                strategy    = EXCLUDED.strategy,
+                candidates  = EXCLUDED.candidates,
+                description = EXCLUDED.description,
+                updated_at  = NOW()
+            """,
+            payload.name,
+            payload.strategy,
+            candidates_json,
+            payload.description,
+        )
+    return JSONResponse(
+        content={
+            "name": payload.name,
+            "strategy": payload.strategy,
+            "candidates": [c.model_dump() for c in payload.candidates],
+            "description": payload.description,
+        }
+    )
 
 
 async def _compute_metrics_overview(
