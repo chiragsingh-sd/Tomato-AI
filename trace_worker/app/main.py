@@ -125,6 +125,14 @@ def parse_trace_event(fields: dict[str, Any]) -> dict[str, Any]:
         except (TypeError, ValueError):
             prompt_version = None
 
+    raw_ab_exp = data.get("ab_experiment_id")
+    ab_experiment_id: int | None = None
+    if raw_ab_exp is not None and not isinstance(raw_ab_exp, bool):
+        try:
+            ab_experiment_id = int(raw_ab_exp)
+        except (TypeError, ValueError):
+            ab_experiment_id = None
+
     return {
         "trace_id": trace_id.strip(),
         "team_id": team_id,
@@ -147,6 +155,8 @@ def parse_trace_event(fields: dict[str, Any]) -> dict[str, Any]:
         "error_code": data.get("error_code") if isinstance(data.get("error_code"), str) else None,
         "schema_repair_attempted": bool(data.get("schema_repair_attempted", False)),
         "schema_repaired": bool(data.get("schema_repaired", False)),
+        "ab_experiment_id": ab_experiment_id,
+        "ab_variant": data.get("ab_variant") if data.get("ab_variant") in ("A", "B") else None,
         "prompt_preview": data.get("prompt_preview") if isinstance(data.get("prompt_preview"), str) else None,
         "response_preview": data.get("response_preview") if isinstance(data.get("response_preview"), str) else None,
         "redacted_counts_json": json.dumps(redacted_counts, sort_keys=True),
@@ -180,6 +190,8 @@ async def insert_trace(db_pool: Any, row: dict[str, Any]) -> None:
                 error_code,
                 schema_repair_attempted,
                 schema_repaired,
+                ab_experiment_id,
+                ab_variant,
                 prompt_preview,
                 response_preview,
                 redacted_counts,
@@ -188,7 +200,7 @@ async def insert_trace(db_pool: Any, row: dict[str, Any]) -> None:
             VALUES (
                 $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                 $11, $12, $13, $14, $15, $16, $17, $18, $19, $20,
-                $21, $22, $23, $24::jsonb, $25
+                $21, $22, $23, $24, $25, $26::jsonb, $27
             )
             ON CONFLICT (trace_id) DO NOTHING
             """,
@@ -213,6 +225,8 @@ async def insert_trace(db_pool: Any, row: dict[str, Any]) -> None:
             row["error_code"],
             row["schema_repair_attempted"],
             row["schema_repaired"],
+            row["ab_experiment_id"],
+            row["ab_variant"],
             row["prompt_preview"],
             row["response_preview"],
             row["redacted_counts_json"],

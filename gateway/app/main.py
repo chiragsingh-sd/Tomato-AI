@@ -2,6 +2,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from decimal import Decimal
+import hashlib
 import json
 import logging
 import re
@@ -78,6 +79,7 @@ from shared.redaction import (
     extract_prompt_text,
     extract_response_text,
     merge_redaction_counts,
+    redact_text,
     redact_messages,
 )
 
@@ -121,6 +123,8 @@ def _tomato_headers(
     attempts: list[str] | None = None,
     cache_status: str = "MISS",
     guardrail_status: str | None = None,
+    ab_experiment_name: str | None = None,
+    ab_variant: str | None = None,
 ) -> dict[str, str]:
     headers = {"X-Tomato-Trace-Id": trace_id}
     if provider_name is not None:
@@ -131,6 +135,10 @@ def _tomato_headers(
         headers["X-Tomato-Attempts"] = ",".join(attempts)
     if guardrail_status is not None:
         headers["X-Tomato-Guardrail"] = guardrail_status
+    if ab_experiment_name is not None:
+        headers["X-Tomato-AB-Experiment"] = ab_experiment_name
+    if ab_variant is not None:
+        headers["X-Tomato-AB-Variant"] = ab_variant
     return headers
 
 
@@ -1116,6 +1124,61 @@ async def chat_completions(request: Request):
         providers=request.app.state.providers,
         allow_fallback=allow_fallback,
     )
+
+    ab_experiment_id: int | None = None
+    ab_experiment_name: str | None = None
+    ab_variant: str | None = None
+    if requested_model == "auto":
+        try:
+            async with request.app.state.db_pool.acquire() as conn:
+                ab_row = await conn.fetchrow(
+                    """
+                    SELECT id, name, variant_a_provider, variant_a_model, weight_a,
+                           variant_b_provider, variant_b_model, weight_b
+                    FROM ab_experiments
+                    WHERE active = true
+                      AND (team_id = $1 OR team_id IS NULL)
+                      AND (weight_a + weight_b) > 0
+                    ORDER BY team_id NULLS LAST, id DESC
+                    LIMIT 1
+                    """,
+                    team_id,
+                )
+        except Exception:
+            ab_row = None
+        if ab_row is not None:
+            total_w = int(ab_row["weight_a"]) + int(ab_row["weight_b"])
+            sticky_key = (
+                (request.headers.get("x-tomato-user-id") or "").strip()
+                or team.key_prefix
+                or f"team:{team_id}"
+            )
+            bucket = (
+                int(
+                    hashlib.sha256(f"{ab_row['id']}:{sticky_key}".encode("utf-8")).hexdigest()[:8],
+                    16,
+                )
+                % total_w
+            )
+            chosen_variant = "A" if bucket < int(ab_row["weight_a"]) else "B"
+            chosen_prov_name = (
+                ab_row["variant_a_provider"] if chosen_variant == "A" else ab_row["variant_b_provider"]
+            )
+            chosen_model = (
+                ab_row["variant_a_model"] if chosen_variant == "A" else ab_row["variant_b_model"]
+            )
+            prov_obj = next((p for p in request.app.state.providers if p.name == chosen_prov_name), None)
+            if prov_obj is not None and chosen_model in prov_obj.models:
+                ab_experiment_id = int(ab_row["id"])
+                ab_experiment_name = str(ab_row["name"])
+                ab_variant = chosen_variant
+                primary = Candidate(provider=prov_obj, model=chosen_model)
+                if allow_fallback:
+                    candidates = [primary] + [
+                        c for c in candidates if not (c.provider.name == chosen_prov_name and c.model == chosen_model)
+                    ]
+                else:
+                    candidates = [primary]
     if chaos_fail_providers and allow_fallback:
         if all(c.provider.name in chaos_fail_providers for c in candidates):
             existing_names = {c.provider.name for c in candidates}
@@ -1658,6 +1721,8 @@ async def chat_completions(request: Request):
                             cost_inr=cost_inr,
                             schema_repair_attempted=schema_repair_attempted,
                             schema_repaired=schema_repaired,
+                            ab_experiment_id=ab_experiment_id,
+                            ab_variant=ab_variant,
                             raw_prompt=raw_prompt_text,
                             raw_response=extract_response_text(response_body),
                             extra_redacted_counts=merge_redaction_counts(
@@ -1674,6 +1739,8 @@ async def chat_completions(request: Request):
                                 attempts=attempts,
                                 cache_status=cache_status,
                                 guardrail_status=guardrail_hdr,
+                                ab_experiment_name=ab_experiment_name,
+                                ab_variant=ab_variant,
                             ),
                             **final_headers,
                         }
@@ -2096,6 +2163,8 @@ async def chat_completions(request: Request):
                         billable_output_tokens=o_tok,
                         cost_inr=c_inr,
                         error_code=stream_state["error_code"],
+                        ab_experiment_id=ab_experiment_id,
+                        ab_variant=ab_variant,
                         raw_prompt=raw_prompt_text,
                         raw_response=stream_preview,
                         extra_redacted_counts=input_redacted_counts or None,
@@ -2171,6 +2240,8 @@ async def chat_completions(request: Request):
                         attempts=attempts,
                         cache_status=cache_status,
                         guardrail_status="STREAM_ACTIVE" if guardrail_active else "OFF",
+                        ab_experiment_name=ab_experiment_name,
+                        ab_variant=ab_variant,
                     ),
                     "Cache-Control": "no-cache",
                     "X-Accel-Buffering": "no",
@@ -2254,3 +2325,83 @@ async def chat_completions(request: Request):
         return await _run_with_reservation()
     finally:
         await _release_once()
+
+
+@app.post("/v1/feedback")
+async def submit_feedback(request: Request) -> JSONResponse:
+    trace_id = str(uuid.uuid4())
+    team, auth_err = await _authenticate(request)
+    if auth_err is not None or team is None:
+        return _with_headers(
+            auth_err or openai_error(401, "Invalid API key.", error_type="authentication_error", code="invalid_api_key"),
+            _tomato_headers(trace_id),
+        )
+
+    try:
+        body = await request.json()
+    except ValueError:
+        return openai_error(400, "Invalid JSON body.", error_type="invalid_request_error", code="invalid_json")
+    if not isinstance(body, dict):
+        return openai_error(400, "Body must be a JSON object.", error_type="invalid_request_error", code="invalid_body")
+
+    target_trace_id = body.get("trace_id")
+    if not isinstance(target_trace_id, str) or not target_trace_id.strip():
+        return openai_error(400, "'trace_id' is required.", error_type="invalid_request_error", param="trace_id")
+    target_trace_id = target_trace_id.strip()
+
+    score = body.get("score")
+    if isinstance(score, bool) or not isinstance(score, int) or score < -1 or score > 5:
+        return openai_error(400, "'score' must be an integer between -1 and 5.", error_type="invalid_request_error", param="score")
+
+    comment_raw = body.get("comment")
+    comment_redacted: str | None = None
+    if comment_raw is not None:
+        if not isinstance(comment_raw, str):
+            return openai_error(400, "'comment' must be a string.", error_type="invalid_request_error", param="comment")
+        comment_redacted, _ = redact_text(comment_raw[:500])
+
+    trace_row = None
+    async with request.app.state.db_pool.acquire() as conn:
+        for _ in range(5):
+            trace_row = await conn.fetchrow(
+                """
+                SELECT ab_experiment_id, ab_variant
+                FROM request_traces
+                WHERE trace_id = $1 AND team_id = $2
+                """,
+                target_trace_id,
+                team.team_id,
+            )
+            if trace_row is not None:
+                break
+            await asyncio.sleep(0.1)
+
+        if trace_row is None:
+            return openai_error(404, "Trace not found for this team.", error_type="invalid_request_error", code="trace_not_found")
+        if trace_row["ab_experiment_id"] is None or trace_row["ab_variant"] not in ("A", "B"):
+            return openai_error(400, "Trace is not associated with an A/B experiment.", error_type="invalid_request_error", code="not_ab_trace")
+
+        await conn.execute(
+            """
+            INSERT INTO ab_feedback (trace_id, team_id, experiment_id, variant, score, comment)
+            VALUES ($1, $2, $3, $4, $5, $6)
+            ON CONFLICT (trace_id) DO UPDATE SET
+                score = EXCLUDED.score,
+                comment = EXCLUDED.comment
+            """,
+            target_trace_id,
+            team.team_id,
+            int(trace_row["ab_experiment_id"]),
+            trace_row["ab_variant"],
+            score,
+            comment_redacted,
+        )
+
+    return JSONResponse(
+        content={
+            "trace_id": target_trace_id,
+            "experiment_id": int(trace_row["ab_experiment_id"]),
+            "variant": trace_row["ab_variant"],
+            "score": score,
+        }
+    )

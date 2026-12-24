@@ -71,6 +71,17 @@ class AdminTeamUpdateRequest(BaseModel):
     blocked_topics: list[str] | None = None
 
 
+class ABExperimentCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    team_id: int | None = None
+    variant_a_provider: str = Field(min_length=1)
+    variant_a_model: str = Field(min_length=1)
+    weight_a: int = Field(default=50, ge=0, le=100)
+    variant_b_provider: str = Field(min_length=1)
+    variant_b_model: str = Field(min_length=1)
+    weight_b: int = Field(default=50, ge=0, le=100)
+
+
 def _sanitized_validation_response(exc: ValidationError) -> JSONResponse:
     sanitized_errors = [
         {k: v for k, v in err.items() if k != "input"}
@@ -1583,6 +1594,189 @@ async def admin_upsert_policy(request: Request) -> JSONResponse:
     )
 
 
+@app.post("/api/admin/ab/experiments", status_code=status.HTTP_201_CREATED)
+async def admin_create_ab_experiment(request: Request) -> JSONResponse:
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+    try:
+        payload = ABExperimentCreateRequest.model_validate_json(await request.body())
+    except ValidationError as exc:
+        return _sanitized_validation_response(exc)
+
+    if payload.weight_a + payload.weight_b <= 0:
+        return JSONResponse(status_code=400, content={"detail": "weight_a + weight_b must be > 0"})
+
+    providers_by_name = {p.name: p for p in request.app.state.providers}
+    for label, prov_name, model_id in (
+        ("variant_a", payload.variant_a_provider, payload.variant_a_model),
+        ("variant_b", payload.variant_b_provider, payload.variant_b_model),
+    ):
+        prov = providers_by_name.get(prov_name)
+        if prov is None:
+            return JSONResponse(status_code=400, content={"detail": f"Unknown {label} provider '{prov_name}'"})
+        if model_id not in prov.models:
+            return JSONResponse(
+                status_code=400,
+                content={"detail": f"Model '{model_id}' not configured for provider '{prov_name}'"},
+            )
+
+    async with request.app.state.db_pool.acquire() as conn:
+        if payload.team_id is not None:
+            t_ok = await conn.fetchval("SELECT 1 FROM teams WHERE id = $1", payload.team_id)
+            if not t_ok:
+                return JSONResponse(status_code=404, content={"detail": "Team not found"})
+        try:
+            exp_id = await conn.fetchval(
+                """
+                INSERT INTO ab_experiments (
+                    name, team_id,
+                    variant_a_provider, variant_a_model, weight_a,
+                    variant_b_provider, variant_b_model, weight_b,
+                    active
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, true)
+                RETURNING id
+                """,
+                payload.name.strip(),
+                payload.team_id,
+                payload.variant_a_provider,
+                payload.variant_a_model,
+                payload.weight_a,
+                payload.variant_b_provider,
+                payload.variant_b_model,
+                payload.weight_b,
+            )
+        except asyncpg.UniqueViolationError:
+            return JSONResponse(status_code=409, content={"detail": "Experiment name already exists"})
+
+    return JSONResponse(
+        status_code=status.HTTP_201_CREATED,
+        content={"id": int(exp_id), "name": payload.name.strip(), "active": True},
+    )
+
+
+@app.get("/api/admin/ab/experiments")
+async def admin_list_ab_experiments(request: Request) -> JSONResponse:
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+    async with request.app.state.db_pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT id, name, team_id, variant_a_provider, variant_a_model, weight_a,
+                   variant_b_provider, variant_b_model, weight_b, active, created_at
+            FROM ab_experiments
+            ORDER BY id DESC
+            LIMIT 50
+            """
+        )
+    return JSONResponse(
+        content={
+            "experiments": [
+                {
+                    "id": int(r["id"]),
+                    "name": r["name"],
+                    "team_id": int(r["team_id"]) if r["team_id"] is not None else None,
+                    "variant_a": {"provider": r["variant_a_provider"], "model": r["variant_a_model"], "weight": int(r["weight_a"])},
+                    "variant_b": {"provider": r["variant_b_provider"], "model": r["variant_b_model"], "weight": int(r["weight_b"])},
+                    "active": bool(r["active"]),
+                    "created_at": r["created_at"].isoformat() if r["created_at"] else None,
+                }
+                for r in rows
+            ]
+        }
+    )
+
+
+@app.post("/api/admin/ab/experiments/{experiment_id}/deactivate")
+async def admin_deactivate_ab_experiment(experiment_id: str, request: Request) -> JSONResponse:
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+    try:
+        exp_id = int(experiment_id)
+    except ValueError:
+        return JSONResponse(status_code=400, content={"detail": "Invalid experiment_id"})
+    async with request.app.state.db_pool.acquire() as conn:
+        updated = await conn.fetchval(
+            "UPDATE ab_experiments SET active = false WHERE id = $1 RETURNING id",
+            exp_id,
+        )
+    if updated is None:
+        return JSONResponse(status_code=404, content={"detail": "Experiment not found"})
+    return JSONResponse(content={"id": int(updated), "active": False})
+
+
+@app.get("/api/admin/ab/experiments/{experiment_id}/comparison")
+async def admin_ab_comparison(experiment_id: str, request: Request) -> JSONResponse:
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+    try:
+        exp_id = int(experiment_id)
+    except ValueError:
+        return JSONResponse(status_code=400, content={"detail": "Invalid experiment_id"})
+    async with request.app.state.db_pool.acquire() as conn:
+        exp = await conn.fetchrow(
+            "SELECT id, name, team_id, active FROM ab_experiments WHERE id = $1",
+            exp_id,
+        )
+        if exp is None:
+            return JSONResponse(status_code=404, content={"detail": "Experiment not found"})
+
+        trace_rows = await conn.fetch(
+            """
+            SELECT ab_variant AS variant,
+                   COUNT(*)::int AS requests,
+                   COALESCE(AVG(latency_ms), 0)::float8 AS avg_latency_ms,
+                   COALESCE(SUM(cost_inr), 0)::float8 AS total_cost_inr,
+                   COALESCE(AVG(cost_inr), 0)::float8 AS avg_cost_inr
+            FROM request_traces
+            WHERE ab_experiment_id = $1 AND ab_variant IN ('A', 'B')
+            GROUP BY ab_variant
+            """,
+            exp_id,
+        )
+        fb_rows = await conn.fetch(
+            """
+            SELECT variant,
+                   COUNT(*)::int AS feedback_count,
+                   COALESCE(AVG(score), 0)::float8 AS avg_score,
+                   COALESCE(AVG(CASE WHEN score > 0 THEN 1.0 ELSE 0.0 END), 0)::float8 AS positive_rate
+            FROM ab_feedback
+            WHERE experiment_id = $1
+            GROUP BY variant
+            """,
+            exp_id,
+        )
+
+    variants: dict[str, dict] = {
+        "A": {"requests": 0, "avg_latency_ms": 0.0, "total_cost_inr": 0.0, "avg_cost_inr": 0.0, "feedback_count": 0, "avg_score": 0.0, "positive_rate": 0.0},
+        "B": {"requests": 0, "avg_latency_ms": 0.0, "total_cost_inr": 0.0, "avg_cost_inr": 0.0, "feedback_count": 0, "avg_score": 0.0, "positive_rate": 0.0},
+    }
+    for r in trace_rows:
+        v = r["variant"]
+        variants[v]["requests"] = int(r["requests"])
+        variants[v]["avg_latency_ms"] = round(float(r["avg_latency_ms"]), 2)
+        variants[v]["total_cost_inr"] = round(float(r["total_cost_inr"]), 6)
+        variants[v]["avg_cost_inr"] = round(float(r["avg_cost_inr"]), 6)
+    for r in fb_rows:
+        v = r["variant"]
+        variants[v]["feedback_count"] = int(r["feedback_count"])
+        variants[v]["avg_score"] = round(float(r["avg_score"]), 3)
+        variants[v]["positive_rate"] = round(float(r["positive_rate"]), 3)
+
+    return JSONResponse(
+        content={
+            "experiment_id": int(exp["id"]),
+            "name": exp["name"],
+            "active": bool(exp["active"]),
+            "variants": variants,
+        }
+    )
+
+
 async def _compute_metrics_overview(
     conn,
     *,
@@ -2026,6 +2220,189 @@ async def upsert_eval_policy(request: Request) -> JSONResponse:
             "strategy": payload.strategy,
             "candidates": [c.model_dump() for c in payload.candidates],
             "description": payload.description,
+        }
+    )
+
+
+@app.post("/api/admin/ab/experiments", status_code=status.HTTP_201_CREATED)
+async def admin_create_ab_experiment(request: Request) -> JSONResponse:
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+    try:
+        payload = ABExperimentCreateRequest.model_validate_json(await request.body())
+    except ValidationError as exc:
+        return _sanitized_validation_response(exc)
+
+    if payload.weight_a + payload.weight_b <= 0:
+        return JSONResponse(status_code=400, content={"detail": "weight_a + weight_b must be > 0"})
+
+    providers_by_name = {p.name: p for p in request.app.state.providers}
+    for label, prov_name, model_id in (
+        ("variant_a", payload.variant_a_provider, payload.variant_a_model),
+        ("variant_b", payload.variant_b_provider, payload.variant_b_model),
+    ):
+        prov = providers_by_name.get(prov_name)
+        if prov is None:
+            return JSONResponse(status_code=400, content={"detail": f"Unknown {label} provider '{prov_name}'"})
+        if model_id not in prov.models:
+            return JSONResponse(
+                status_code=400,
+                content={"detail": f"Model '{model_id}' not configured for provider '{prov_name}'"},
+            )
+
+    async with request.app.state.db_pool.acquire() as conn:
+        if payload.team_id is not None:
+            t_ok = await conn.fetchval("SELECT 1 FROM teams WHERE id = $1", payload.team_id)
+            if not t_ok:
+                return JSONResponse(status_code=404, content={"detail": "Team not found"})
+        try:
+            exp_id = await conn.fetchval(
+                """
+                INSERT INTO ab_experiments (
+                    name, team_id,
+                    variant_a_provider, variant_a_model, weight_a,
+                    variant_b_provider, variant_b_model, weight_b,
+                    active
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, true)
+                RETURNING id
+                """,
+                payload.name.strip(),
+                payload.team_id,
+                payload.variant_a_provider,
+                payload.variant_a_model,
+                payload.weight_a,
+                payload.variant_b_provider,
+                payload.variant_b_model,
+                payload.weight_b,
+            )
+        except asyncpg.UniqueViolationError:
+            return JSONResponse(status_code=409, content={"detail": "Experiment name already exists"})
+
+    return JSONResponse(
+        status_code=status.HTTP_201_CREATED,
+        content={"id": int(exp_id), "name": payload.name.strip(), "active": True},
+    )
+
+
+@app.get("/api/admin/ab/experiments")
+async def admin_list_ab_experiments(request: Request) -> JSONResponse:
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+    async with request.app.state.db_pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT id, name, team_id, variant_a_provider, variant_a_model, weight_a,
+                   variant_b_provider, variant_b_model, weight_b, active, created_at
+            FROM ab_experiments
+            ORDER BY id DESC
+            LIMIT 50
+            """
+        )
+    return JSONResponse(
+        content={
+            "experiments": [
+                {
+                    "id": int(r["id"]),
+                    "name": r["name"],
+                    "team_id": int(r["team_id"]) if r["team_id"] is not None else None,
+                    "variant_a": {"provider": r["variant_a_provider"], "model": r["variant_a_model"], "weight": int(r["weight_a"])},
+                    "variant_b": {"provider": r["variant_b_provider"], "model": r["variant_b_model"], "weight": int(r["weight_b"])},
+                    "active": bool(r["active"]),
+                    "created_at": r["created_at"].isoformat() if r["created_at"] else None,
+                }
+                for r in rows
+            ]
+        }
+    )
+
+
+@app.post("/api/admin/ab/experiments/{experiment_id}/deactivate")
+async def admin_deactivate_ab_experiment(experiment_id: str, request: Request) -> JSONResponse:
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+    try:
+        exp_id = int(experiment_id)
+    except ValueError:
+        return JSONResponse(status_code=400, content={"detail": "Invalid experiment_id"})
+    async with request.app.state.db_pool.acquire() as conn:
+        updated = await conn.fetchval(
+            "UPDATE ab_experiments SET active = false WHERE id = $1 RETURNING id",
+            exp_id,
+        )
+    if updated is None:
+        return JSONResponse(status_code=404, content={"detail": "Experiment not found"})
+    return JSONResponse(content={"id": int(updated), "active": False})
+
+
+@app.get("/api/admin/ab/experiments/{experiment_id}/comparison")
+async def admin_ab_comparison(experiment_id: str, request: Request) -> JSONResponse:
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+    try:
+        exp_id = int(experiment_id)
+    except ValueError:
+        return JSONResponse(status_code=400, content={"detail": "Invalid experiment_id"})
+    async with request.app.state.db_pool.acquire() as conn:
+        exp = await conn.fetchrow(
+            "SELECT id, name, team_id, active FROM ab_experiments WHERE id = $1",
+            exp_id,
+        )
+        if exp is None:
+            return JSONResponse(status_code=404, content={"detail": "Experiment not found"})
+
+        trace_rows = await conn.fetch(
+            """
+            SELECT ab_variant AS variant,
+                   COUNT(*)::int AS requests,
+                   COALESCE(AVG(latency_ms), 0)::float8 AS avg_latency_ms,
+                   COALESCE(SUM(cost_inr), 0)::float8 AS total_cost_inr,
+                   COALESCE(AVG(cost_inr), 0)::float8 AS avg_cost_inr
+            FROM request_traces
+            WHERE ab_experiment_id = $1 AND ab_variant IN ('A', 'B')
+            GROUP BY ab_variant
+            """,
+            exp_id,
+        )
+        fb_rows = await conn.fetch(
+            """
+            SELECT variant,
+                   COUNT(*)::int AS feedback_count,
+                   COALESCE(AVG(score), 0)::float8 AS avg_score,
+                   COALESCE(AVG(CASE WHEN score > 0 THEN 1.0 ELSE 0.0 END), 0)::float8 AS positive_rate
+            FROM ab_feedback
+            WHERE experiment_id = $1
+            GROUP BY variant
+            """,
+            exp_id,
+        )
+
+    variants: dict[str, dict] = {
+        "A": {"requests": 0, "avg_latency_ms": 0.0, "total_cost_inr": 0.0, "avg_cost_inr": 0.0, "feedback_count": 0, "avg_score": 0.0, "positive_rate": 0.0},
+        "B": {"requests": 0, "avg_latency_ms": 0.0, "total_cost_inr": 0.0, "avg_cost_inr": 0.0, "feedback_count": 0, "avg_score": 0.0, "positive_rate": 0.0},
+    }
+    for r in trace_rows:
+        v = r["variant"]
+        variants[v]["requests"] = int(r["requests"])
+        variants[v]["avg_latency_ms"] = round(float(r["avg_latency_ms"]), 2)
+        variants[v]["total_cost_inr"] = round(float(r["total_cost_inr"]), 6)
+        variants[v]["avg_cost_inr"] = round(float(r["avg_cost_inr"]), 6)
+    for r in fb_rows:
+        v = r["variant"]
+        variants[v]["feedback_count"] = int(r["feedback_count"])
+        variants[v]["avg_score"] = round(float(r["avg_score"]), 3)
+        variants[v]["positive_rate"] = round(float(r["positive_rate"]), 3)
+
+    return JSONResponse(
+        content={
+            "experiment_id": int(exp["id"]),
+            "name": exp["name"],
+            "active": bool(exp["active"]),
+            "variants": variants,
         }
     )
 
