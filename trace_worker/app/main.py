@@ -135,6 +135,8 @@ def parse_trace_event(fields: dict[str, Any]) -> dict[str, Any]:
         "billable_output_tokens": max(0, int(data.get("billable_output_tokens") or 0)),
         "cost_inr": _parse_cost_inr(data.get("cost_inr")),
         "error_code": data.get("error_code") if isinstance(data.get("error_code"), str) else None,
+        "schema_repair_attempted": bool(data.get("schema_repair_attempted", False)),
+        "schema_repaired": bool(data.get("schema_repaired", False)),
         "prompt_preview": data.get("prompt_preview") if isinstance(data.get("prompt_preview"), str) else None,
         "response_preview": data.get("response_preview") if isinstance(data.get("response_preview"), str) else None,
         "redacted_counts_json": json.dumps(redacted_counts, sort_keys=True),
@@ -164,6 +166,8 @@ async def insert_trace(db_pool: Any, row: dict[str, Any]) -> None:
                 billable_output_tokens,
                 cost_inr,
                 error_code,
+                schema_repair_attempted,
+                schema_repaired,
                 prompt_preview,
                 response_preview,
                 redacted_counts,
@@ -171,7 +175,8 @@ async def insert_trace(db_pool: Any, row: dict[str, Any]) -> None:
             )
             VALUES (
                 $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-                $11, $12, $13, $14, $15, $16, $17, $18, $19, $20::jsonb, $21
+                $11, $12, $13, $14, $15, $16, $17, $18, $19, $20,
+                $21, $22::jsonb, $23
             )
             ON CONFLICT (trace_id) DO NOTHING
             """,
@@ -192,6 +197,8 @@ async def insert_trace(db_pool: Any, row: dict[str, Any]) -> None:
             row["billable_output_tokens"],
             row["cost_inr"],
             row["error_code"],
+            row["schema_repair_attempted"],
+            row["schema_repaired"],
             row["prompt_preview"],
             row["response_preview"],
             row["redacted_counts_json"],

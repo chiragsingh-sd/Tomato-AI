@@ -54,13 +54,16 @@ def quantize_usd(cost_usd: Decimal) -> Decimal:
     return cost_usd.quantize(_USD_QUANT, rounding=ROUND_HALF_UP)
 
 
-def _extract_user_texts(messages: Any) -> list[str]:
-    """Extract text content from user messages only (system messages are not checked)."""
+_GUARDRAIL_ROLES = frozenset({"user", "system", "developer"})
+
+
+def _extract_guardrail_texts(messages: Any) -> list[str]:
+    """Extract text content from user, system, and developer messages."""
     if not isinstance(messages, list):
         return []
     texts: list[str] = []
     for msg in messages:
-        if not isinstance(msg, dict) or msg.get("role") != "user":
+        if not isinstance(msg, dict) or msg.get("role") not in _GUARDRAIL_ROLES:
             continue
         content = msg.get("content")
         if isinstance(content, str):
@@ -83,22 +86,21 @@ def _compile_topic_pattern(topic: str) -> re.Pattern[str]:
 
 
 def find_blocked_topic(messages: Any, blocked_topics: list[str] | None) -> str | None:
-    """Return the first matched blocked topic across user messages, or None.
+    """Return the first matched blocked topic across user/system/developer messages, or None.
 
-    Blank/whitespace topics are ignored. Only checks role=='user' messages.
-    Callers must never log prompt contents or matched user text.
+    Blank/whitespace topics are ignored. Callers must never log prompt contents or matched text.
     """
     if not blocked_topics:
         return None
     cleaned_topics = [t.strip() for t in blocked_topics if isinstance(t, str) and t.strip()]
     if not cleaned_topics:
         return None
-    user_texts = _extract_user_texts(messages)
-    if not user_texts:
+    texts = _extract_guardrail_texts(messages)
+    if not texts:
         return None
     for topic in cleaned_topics:
         pattern = _compile_topic_pattern(topic)
-        for text in user_texts:
+        for text in texts:
             if pattern.search(text):
                 return topic
     return None

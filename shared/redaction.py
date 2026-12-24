@@ -41,6 +41,28 @@ _CARD_RE = re.compile(
 _AADHAAR_RE = re.compile(
     r"(?<!\d)[2-9]\d{3}[\s-]?\d{4}[\s-]?\d{4}(?!\d)"
 )
+_NON_PII_NUMERIC_KEYS = frozenset({
+    "timestamp",
+    "created_at",
+    "updated_at",
+    "count",
+    "tokens",
+    "duration_ms",
+    "id",
+    "order_id",
+})
+
+
+def _is_compact_timestamp(raw: str) -> bool:
+    """Return True for bare 12-digit compact YYYYMMDDHHMM timestamps (avoids Aadhaar false positives)."""
+    if not raw.isdigit() or len(raw) != 12:
+        return False
+    yyyy = int(raw[0:4])
+    mm = int(raw[4:6])
+    dd = int(raw[6:8])
+    hh = int(raw[8:10])
+    mi = int(raw[10:12])
+    return 1900 <= yyyy <= 2100 and 1 <= mm <= 12 and 1 <= dd <= 31 and 0 <= hh <= 23 and 0 <= mi <= 59
 _PHONE_RE = re.compile(
     r"(?<!\d)(?<![A-Za-z]-)(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)[\s.-]?|\d{3}[\s.-])\d{3}[\s.-]\d{4}(?!\d)"
     r"|(?<!\d)(?<![A-Za-z]-)(?:\+91[\s.-]?|0)?[6-9]\d{4}[\s.-]?\d{5}(?!\d)"
@@ -100,9 +122,15 @@ def redact_text(text: str) -> tuple[str, dict[str, int]]:
 
     result = _CARD_RE.sub(_card_sub, result)
 
-    # 7. Aadhaar-like
-    result, n = _AADHAAR_RE.subn("[REDACTED_AADHAAR]", result)
-    _bump("aadhaar", n)
+    # 7. Aadhaar-like (skip bare 12-digit compact YYYYMMDDHHMM timestamps)
+    def _aadhaar_sub(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        if _is_compact_timestamp(raw):
+            return raw
+        _bump("aadhaar", 1)
+        return "[REDACTED_AADHAAR]"
+
+    result = _AADHAAR_RE.sub(_aadhaar_sub, result)
 
     # 8. Phone numbers
     result, n = _PHONE_RE.subn("[REDACTED_PHONE]", result)
@@ -138,12 +166,16 @@ def merge_redaction_counts(*dicts: dict[str, int]) -> dict[str, int]:
     return merged
 
 
-def _redact_json_value(value: Any) -> tuple[Any, dict[str, int], bool]:
+def _redact_json_value(value: Any, *, key_name: str | None = None) -> tuple[Any, dict[str, int], bool]:
     """Recursively redact strings and numeric PII inside parsed JSON while keeping structure valid."""
     if isinstance(value, str):
         redacted, counts = redact_text(value)
         return redacted, counts, bool(counts)
     if isinstance(value, int) and not isinstance(value, bool):
+        if key_name is not None and key_name.strip().lower() in _NON_PII_NUMERIC_KEYS:
+            return value, {}, False
+        if _is_compact_timestamp(str(abs(value))):
+            return value, {}, False
         redacted, counts = redact_text(str(value))
         if counts:
             return redacted, counts, True
@@ -164,7 +196,7 @@ def _redact_json_value(value: Any) -> tuple[Any, dict[str, int], bool]:
         changed = False
         out_dict: dict[str, Any] = {}
         for k, v in value.items():
-            new_v, v_counts, v_changed = _redact_json_value(v)
+            new_v, v_counts, v_changed = _redact_json_value(v, key_name=str(k))
             out_dict[k] = new_v
             if v_changed:
                 changed = True

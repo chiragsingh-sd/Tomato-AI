@@ -284,6 +284,32 @@ async def chat_completions(request: Request):
     payload = await request.json()
     messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
     echo_text = _extract_last_user_message(messages)
+    # Deterministic Step 5 JSON-schema repair helpers (scan all user messages since repair appends a new user turn)
+    has_repair_marker = any(
+        isinstance(m, dict) and "[TOMATO_SCHEMA_REPAIR]" in str(m.get("content", ""))
+        for m in messages
+    )
+    user_contents = [
+        str(m.get("content", ""))
+        for m in messages
+        if isinstance(m, dict) and m.get("role") == "user" and isinstance(m.get("content"), str)
+    ]
+    marker_bad_always = any("[mock_json_always_bad]" in c for c in user_contents)
+    marker_bad_then_good = next(
+        (c for c in user_contents if "[mock_json_bad_then_good:" in c and c.endswith("]")),
+        None,
+    )
+    marker_literal = next(
+        (c for c in user_contents if "[mock_json_literal:" in c and c.endswith("]")),
+        None,
+    )
+    if marker_bad_always:
+        echo_text = '{"wrong_field": 123}'
+    elif marker_bad_then_good is not None:
+        raw_after = marker_bad_then_good.split("[mock_json_bad_then_good:", 1)[1][:-1]
+        echo_text = raw_after if has_repair_marker else "not-valid-json{"
+    elif marker_literal is not None:
+        echo_text = marker_literal.split("[mock_json_literal:", 1)[1][:-1]
     is_stream = bool(payload.get("stream", False))
     include_usage = (
         isinstance(payload.get("stream_options"), dict)

@@ -47,6 +47,11 @@ from app.resilience import (
     classify_status,
     compute_backoff_seconds,
 )
+from app.schema_validation import (
+    build_repair_payload,
+    parse_json_schema_format,
+    validate_json_output,
+)
 from app.routing import (
     Candidate,
     StrategyModelRow,
@@ -816,6 +821,21 @@ async def chat_completions(request: Request):
             _tomato_headers(trace_id),
         )
 
+    json_schema, schema_err = parse_json_schema_format(payload)
+    if schema_err is not None:
+        return _with_headers(
+            openai_error(
+                status_code=400,
+                message=schema_err,
+                error_type="invalid_request_error",
+                param="response_format",
+                code="invalid_json_schema",
+            ),
+            _tomato_headers(trace_id),
+        )
+    # Streaming requests pass through without JSON-schema buffering/validation.
+    active_json_schema = json_schema if not raw_stream else None
+
     guardrail_mode = team.output_guardrail_mode
     guardrail_active = guardrail_mode != "off"
     if raw_stream and guardrail_mode == "redact":
@@ -1271,6 +1291,9 @@ async def chat_completions(request: Request):
                         response_body = result.body
                         guardrail_hdr = "OFF"
                         extra_redacted_counts: dict[str, int] | None = None
+                        schema_repair_attempted = False
+                        schema_repaired = False
+                        final_headers = dict(result.headers)
                         if isinstance(result.body, dict):
                             usage_dict = result.body.get("usage")
                             prompt_tokens, billable_output_tokens, cost_inr = await _record_usage_ledger(
@@ -1285,10 +1308,116 @@ async def chat_completions(request: Request):
                                 release_reserve_tokens=reserved_tokens if not reservation_closed else 0,
                             )
                             reservation_closed = True
+                            if active_json_schema is not None:
+                                is_valid_json, schema_err_summary, bad_content = validate_json_output(
+                                    result.body, active_json_schema
+                                )
+                                if not is_valid_json:
+                                    schema_repair_attempted = True
+                                    repair_payload = build_repair_payload(
+                                        payload,
+                                        bad_content,
+                                        schema_err_summary or "schema mismatch",
+                                    )
+                                    repair_timeout = min(
+                                        settings.provider_request_timeout_seconds,
+                                        max(0.5, deadline - time.monotonic()),
+                                    )
+                                    repair_t0 = time.monotonic()
+                                    repair_result = await adapter.chat_completion(
+                                        payload=repair_payload,
+                                        resolved_model=resolved_model,
+                                        passthrough_headers=passthrough_headers,
+                                        request_timeout_seconds=repair_timeout,
+                                    )
+                                    repair_latency_ms = int((time.monotonic() - repair_t0) * 1000)
+                                    attempts.append(f"{provider.name}:repair:{repair_result.status_code}")
+                                    if isinstance(repair_result.body, dict):
+                                        r_pt, r_bot, r_cost = await _record_usage_ledger(
+                                            request.app.state.db_pool,
+                                            request.app.state.usd_to_inr_rate,
+                                            f"{trace_id}:repair",
+                                            team_id,
+                                            provider.name,
+                                            resolved_model,
+                                            repair_result.body.get("usage"),
+                                            release_reserve_inr=Decimal("0"),
+                                            release_reserve_tokens=0,
+                                        )
+                                        prompt_tokens += r_pt
+                                        billable_output_tokens += r_bot
+                                        cost_inr += r_cost
+                                    repair_valid = False
+                                    if classify_status(repair_result.status_code) == "ok" and isinstance(
+                                        repair_result.body, dict
+                                    ):
+                                        repair_valid, _, _ = validate_json_output(
+                                            repair_result.body, active_json_schema
+                                        )
+                                    if repair_valid:
+                                        schema_repaired = True
+                                        response_body = repair_result.body
+                                        final_headers = dict(repair_result.headers)
+                                        await request.app.state.latency_tracker.record(
+                                            provider.name, resolved_model, repair_latency_ms
+                                        )
+                                    else:
+                                        _log_attempt(
+                                            trace_id,
+                                            team_id,
+                                            provider.name,
+                                            resolved_model,
+                                            attempt_num,
+                                            422,
+                                            "schema_validation_failed",
+                                            repair_latency_ms,
+                                            cb_state,
+                                        )
+                                        await tracer.emit_trace(
+                                            trace_id=trace_id,
+                                            team_id=team_id,
+                                            status_code=422,
+                                            outcome="schema_validation_failed",
+                                            requested_model=requested_model,
+                                            policy_name=resolved_policy_name,
+                                            provider=provider.name,
+                                            model_id=resolved_model,
+                                            cache_status=cache_status,
+                                            fallback_used=used_fallback,
+                                            attempts=",".join(attempts),
+                                            is_stream=False,
+                                            latency_ms=int((time.monotonic() - req_start) * 1000),
+                                            prompt_tokens=prompt_tokens,
+                                            billable_output_tokens=billable_output_tokens,
+                                            cost_inr=cost_inr,
+                                            error_code="schema_validation_failed",
+                                            schema_repair_attempted=True,
+                                            schema_repaired=False,
+                                            raw_prompt=raw_prompt_text,
+                                            extra_redacted_counts=input_redacted_counts or None,
+                                        )
+                                        fail_hdrs = _tomato_headers(
+                                            trace_id,
+                                            provider.name,
+                                            fallback=used_fallback,
+                                            attempts=attempts,
+                                            cache_status=cache_status,
+                                            guardrail_status=guardrail_hdr,
+                                        )
+                                        fail_hdrs["X-Tomato-Schema-Repaired"] = "false"
+                                        return _with_headers(
+                                            openai_error(
+                                                status_code=422,
+                                                message="Assistant output failed JSON schema validation after repair retry.",
+                                                error_type="invalid_request_error",
+                                                code="schema_validation_failed",
+                                            ),
+                                            fail_hdrs,
+                                        )
                             if guardrail_active:
                                 verdict = await safe_check_non_stream(
                                     request.app.state.moderation,
-                                    result.body,
+                                    response_body,
                                     mode=guardrail_mode,
                                     blocked_output_topics=team.blocked_output_topics,
                                     redact_output_secrets=team.redact_output_secrets,
@@ -1327,6 +1456,8 @@ async def chat_completions(request: Request):
                                         billable_output_tokens=billable_output_tokens,
                                         cost_inr=cost_inr,
                                         error_code="moderation_unavailable",
+                                        schema_repair_attempted=schema_repair_attempted,
+                                        schema_repaired=schema_repaired,
                                         raw_prompt=raw_prompt_text,
                                         extra_redacted_counts=input_redacted_counts or None,
                                     )
@@ -1376,6 +1507,8 @@ async def chat_completions(request: Request):
                                         billable_output_tokens=billable_output_tokens,
                                         cost_inr=cost_inr,
                                         error_code="output_policy_violation",
+                                        schema_repair_attempted=schema_repair_attempted,
+                                        schema_repaired=schema_repaired,
                                         raw_prompt=raw_prompt_text,
                                         raw_response="[BLOCKED_BY_OUTPUT_GUARDRAIL]",
                                         extra_redacted_counts=merge_redaction_counts(
@@ -1403,13 +1536,19 @@ async def chat_completions(request: Request):
                                 if verdict.action == "redact" and verdict.redacted_body is not None:
                                     response_body = verdict.redacted_body
                                     extra_redacted_counts = verdict.redacted_counts
-                            elif settings.cache_enabled and not effective_cache_bypass and cache_eligible and not used_fallback:
+                            elif (
+                                settings.cache_enabled
+                                and not effective_cache_bypass
+                                and cache_eligible
+                                and not used_fallback
+                                and not schema_repair_attempted
+                            ):
                                 await cache.store(
                                     team_id=team_id,
                                     scope_hash=scope_hash,
                                     cache_key=cache_key,
                                     messages=payload.get("messages"),
-                                    response_body=result.body,
+                                    response_body=response_body,
                                     provider=provider.name,
                                     model_id=resolved_model,
                                     prompt_tokens=prompt_tokens,
@@ -1444,6 +1583,8 @@ async def chat_completions(request: Request):
                             prompt_tokens=prompt_tokens,
                             billable_output_tokens=billable_output_tokens,
                             cost_inr=cost_inr,
+                            schema_repair_attempted=schema_repair_attempted,
+                            schema_repaired=schema_repaired,
                             raw_prompt=raw_prompt_text,
                             raw_response=extract_response_text(response_body),
                             extra_redacted_counts=merge_redaction_counts(
@@ -1461,8 +1602,10 @@ async def chat_completions(request: Request):
                                 cache_status=cache_status,
                                 guardrail_status=guardrail_hdr,
                             ),
-                            **result.headers,
+                            **final_headers,
                         }
+                        if schema_repaired:
+                            resp_headers["X-Tomato-Schema-Repaired"] = "true"
                         return _with_headers(JSONResponse(status_code=result.status_code, content=response_body), resp_headers)
 
                     if status_kind == "client_error":

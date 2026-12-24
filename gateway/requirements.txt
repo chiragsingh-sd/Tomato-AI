@@ -5,3 +5,4 @@ pydantic-settings==2.14.1
 asyncpg==0.30.0
 httpx==0.28.1
 redis==5.2.1
+jsonschema==4.23.0
