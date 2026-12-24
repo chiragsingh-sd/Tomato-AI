@@ -14,10 +14,14 @@ import math
 import re
 from typing import Any
 
+import httpx
+
 from app.routing import Candidate
 
 logger = logging.getLogger("gateway.cache")
 
+EXPECTED_EMBEDDING_DIM = 768
+MAX_PGVECTOR_HNSW_DIM = 2000
 _ALLOWED_BYPASS_TOKENS = frozenset({"no-cache", "no-store"})
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _SCOPE_PARAM_KEYS = (
@@ -43,22 +47,27 @@ class CacheHit:
 
 
 class EmbeddingProvider(ABC):
-    """Pluggable embedding interface so real embedding models can drop in later."""
+    """Pluggable embedding interface so real embedding models can drop in cleanly."""
 
     embedder_id: str
     dim: int
 
     @abstractmethod
-    def embed(self, text: str) -> list[float] | None:
-        """Return an L2-normalized embedding vector, or None for zero-norm input."""
+    async def aembed(self, text: str) -> list[float] | None:
+        """Return an L2-normalized embedding vector, or None for zero-norm/failed input."""
+
+    async def aclose(self) -> None:
+        return None
 
 
 class LocalHashEmbedder(EmbeddingProvider):
     """Deterministic pure-stdlib signed hashing embedder (tokens + bigrams + char 3-grams)."""
 
-    def __init__(self, dim: int = 64) -> None:
+    def __init__(self, dim: int = EXPECTED_EMBEDDING_DIM) -> None:
+        if dim < 1 or dim > MAX_PGVECTOR_HNSW_DIM:
+            raise ValueError(f"EMBEDDING_DIM must be between 1 and {MAX_PGVECTOR_HNSW_DIM}, got {dim}")
         self.dim = dim
-        self.embedder_id = f"local-hash-v1-{dim}"
+        self.embedder_id = f"local_hash_v1:{dim}"
 
     def _add_feature(self, vec: list[float], feature: str, weight: float) -> None:
         digest = hashlib.blake2b(feature.encode("utf-8"), digest_size=8).digest()
@@ -84,6 +93,135 @@ class LocalHashEmbedder(EmbeddingProvider):
         if norm == 0.0:
             return None
         return [v / norm for v in vec]
+
+    async def aembed(self, text: str) -> list[float] | None:
+        return self.embed(text)
+
+
+class GeminiEmbedder(EmbeddingProvider):
+    """Google Gemini embedContent client with strict x-goog-api-key auth and L2 normalization."""
+
+    def __init__(
+        self,
+        api_key: str,
+        model: str = "gemini-embedding-001",
+        dim: int = EXPECTED_EMBEDDING_DIM,
+        base_url: str = "https://generativelanguage.googleapis.com",
+        timeout_ms: int = 3000,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        clean_key = (api_key or "").strip()
+        if not clean_key:
+            raise ValueError("GEMINI_API_KEY must be set when EMBEDDING_PROVIDER=gemini.")
+        clean_model = (model or "").strip()
+        if not clean_model:
+            raise ValueError("EMBEDDING_MODEL must be non-empty when EMBEDDING_PROVIDER=gemini.")
+        if dim < 1 or dim > MAX_PGVECTOR_HNSW_DIM:
+            raise ValueError(f"EMBEDDING_DIM must be between 1 and {MAX_PGVECTOR_HNSW_DIM}, got {dim}")
+        if timeout_ms < 1:
+            raise ValueError(f"EMBEDDING_TIMEOUT_MS must be >= 1, got {timeout_ms}")
+        clean_base = (base_url or "").strip().rstrip("/")
+        if not clean_base:
+            raise ValueError("EMBEDDING_BASE_URL must be non-empty.")
+
+        self._api_key = clean_key
+        self._model = clean_model
+        self.dim = dim
+        self.embedder_id = f"gemini:{clean_model}:{dim}"
+        self._endpoint = f"{clean_base}/v1beta/models/{clean_model}:embedContent"
+        self._timeout_s = timeout_ms / 1000.0
+        self._owns_client = client is None
+        self._client = client or httpx.AsyncClient(timeout=self._timeout_s)
+
+    async def aclose(self) -> None:
+        if self._owns_client:
+            await self._client.aclose()
+
+    def _validate_and_normalize(self, raw_values: Any) -> list[float] | None:
+        if not isinstance(raw_values, list) or len(raw_values) != self.dim:
+            logger.warning(
+                "cache.gemini_embed_invalid_dim expected=%s got=%s",
+                self.dim,
+                len(raw_values) if isinstance(raw_values, list) else type(raw_values).__name__,
+            )
+            return None
+        vec: list[float] = []
+        for item in raw_values:
+            if isinstance(item, bool) or not isinstance(item, (int, float)):
+                logger.warning("cache.gemini_embed_non_numeric")
+                return None
+            val = float(item)
+            if not math.isfinite(val):
+                logger.warning("cache.gemini_embed_non_finite")
+                return None
+            vec.append(val)
+        norm = math.sqrt(sum(v * v for v in vec))
+        if norm <= 1e-12:
+            logger.warning("cache.gemini_embed_zero_norm")
+            return None
+        return [v / norm for v in vec]
+
+    async def aembed(self, text: str) -> list[float] | None:
+        if not text or not text.strip():
+            return None
+        payload = {
+            "model": f"models/{self._model}",
+            "content": {"parts": [{"text": text}]},
+            "taskType": "SEMANTIC_SIMILARITY",
+            "outputDimensionality": self.dim,
+        }
+        try:
+            resp = await self._client.post(
+                self._endpoint,
+                headers={"x-goog-api-key": self._api_key, "Content-Type": "application/json"},
+                json=payload,
+                timeout=self._timeout_s,
+            )
+            if resp.status_code != 200:
+                logger.warning("cache.gemini_embed_http_error status=%s", resp.status_code)
+                return None
+            data = resp.json()
+        except Exception as exc:
+            logger.warning("cache.gemini_embed_failed exc=%s", type(exc).__name__)
+            return None
+
+        if not isinstance(data, dict):
+            logger.warning("cache.gemini_embed_invalid_body")
+            return None
+        emb_obj = data.get("embedding")
+        if not isinstance(emb_obj, dict):
+            logger.warning("cache.gemini_embed_missing_embedding")
+            return None
+        return self._validate_and_normalize(emb_obj.get("values"))
+
+
+def build_embedder(
+    *,
+    provider: str,
+    model: str,
+    dim: int,
+    timeout_ms: int,
+    base_url: str,
+    gemini_api_key: str,
+) -> EmbeddingProvider:
+    if dim < 1 or dim > MAX_PGVECTOR_HNSW_DIM:
+        raise ValueError(f"EMBEDDING_DIM must be between 1 and {MAX_PGVECTOR_HNSW_DIM}, got {dim}")
+    if dim != EXPECTED_EMBEDDING_DIM:
+        raise ValueError(
+            f"EMBEDDING_DIM={dim} does not match response_cache.embedding schema vector({EXPECTED_EMBEDDING_DIM})."
+        )
+    normalized = (provider or "").strip().lower()
+    if normalized == "local_hash":
+        return LocalHashEmbedder(dim=dim)
+    if normalized == "gemini":
+        return GeminiEmbedder(
+            api_key=gemini_api_key,
+            model=model,
+            dim=dim,
+            base_url=base_url,
+            timeout_ms=timeout_ms,
+        )
+    raise ValueError(f"Unsupported EMBEDDING_PROVIDER '{provider}'; expected 'local_hash' or 'gemini'.")
 
 
 def format_pgvector(vec: Sequence[float]) -> str:
@@ -218,7 +356,7 @@ class ResponseCache:
         similarity_threshold: float = 0.95,
     ) -> None:
         self._db_pool = db_pool
-        self._embedder = embedder or LocalHashEmbedder(dim=64)
+        self._embedder = embedder or LocalHashEmbedder(dim=EXPECTED_EMBEDDING_DIM)
         self._ttl_seconds = max(1, int(ttl_seconds))
         self._similarity_threshold = float(similarity_threshold)
 
@@ -265,7 +403,7 @@ class ResponseCache:
                         model_id=str(exact_row["model_id"]),
                     )
 
-                vec = self._embedder.embed(normalize_messages_text(messages))
+                vec = await self._embedder.aembed(normalize_messages_text(messages))
                 if vec is None:
                     return None
                 vec_str = format_pgvector(vec)
@@ -322,7 +460,7 @@ class ResponseCache:
         if not isinstance(response_body, dict) or has_tool_calls(response_body):
             return
         try:
-            vec = self._embedder.embed(normalize_messages_text(messages))
+            vec = await self._embedder.aembed(normalize_messages_text(messages))
             vec_str = format_pgvector(vec) if vec is not None else None
             body_json = json.dumps(response_body)
             async with self._db_pool.acquire() as conn:

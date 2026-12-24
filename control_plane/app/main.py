@@ -513,6 +513,123 @@ async def admin_revoke_team_key(team_id: int, key_id: int, request: Request) -> 
     )
 
 
+async def _compute_cache_stats(
+    conn,
+    *,
+    team_id: int | None = None,
+    window_hours: int = 24,
+) -> dict:
+    clamped_hours = max(1, min(720, int(window_hours)))
+    if team_id is not None:
+        trace_row = await conn.fetchrow(
+            """
+            SELECT
+                COUNT(*)::bigint AS total_requests,
+                COUNT(*) FILTER (WHERE cache_status = 'HIT')::bigint AS hits_exact,
+                COUNT(*) FILTER (WHERE cache_status = 'HIT_SEMANTIC')::bigint AS hits_semantic,
+                COUNT(*) FILTER (WHERE cache_status = 'MISS')::bigint AS misses,
+                COUNT(*) FILTER (WHERE cache_status = 'BYPASS')::bigint AS bypasses
+            FROM request_traces
+            WHERE created_at >= NOW() - ($1 * INTERVAL '1 hour')
+              AND team_id = $2
+            """,
+            clamped_hours,
+            int(team_id),
+        )
+        cache_row = await conn.fetchrow(
+            """
+            SELECT
+                COUNT(*)::bigint AS active_entries,
+                COALESCE(SUM(hit_count), 0)::bigint AS total_cached_hits
+            FROM response_cache
+            WHERE expires_at > NOW()
+              AND team_id = $1
+            """,
+            int(team_id),
+        )
+        emb_rows = await conn.fetch(
+            """
+            SELECT DISTINCT embedder_id
+            FROM response_cache
+            WHERE expires_at > NOW()
+              AND team_id = $1
+            ORDER BY embedder_id
+            """,
+            int(team_id),
+        )
+    else:
+        trace_row = await conn.fetchrow(
+            """
+            SELECT
+                COUNT(*)::bigint AS total_requests,
+                COUNT(*) FILTER (WHERE cache_status = 'HIT')::bigint AS hits_exact,
+                COUNT(*) FILTER (WHERE cache_status = 'HIT_SEMANTIC')::bigint AS hits_semantic,
+                COUNT(*) FILTER (WHERE cache_status = 'MISS')::bigint AS misses,
+                COUNT(*) FILTER (WHERE cache_status = 'BYPASS')::bigint AS bypasses
+            FROM request_traces
+            WHERE created_at >= NOW() - ($1 * INTERVAL '1 hour')
+            """,
+            clamped_hours,
+        )
+        cache_row = await conn.fetchrow(
+            """
+            SELECT
+                COUNT(*)::bigint AS active_entries,
+                COALESCE(SUM(hit_count), 0)::bigint AS total_cached_hits
+            FROM response_cache
+            WHERE expires_at > NOW()
+            """,
+        )
+        emb_rows = await conn.fetch(
+            """
+            SELECT DISTINCT embedder_id
+            FROM response_cache
+            WHERE expires_at > NOW()
+            ORDER BY embedder_id
+            """,
+        )
+
+    total_requests = int(trace_row["total_requests"])
+    hits_exact = int(trace_row["hits_exact"])
+    hits_semantic = int(trace_row["hits_semantic"])
+    misses = int(trace_row["misses"])
+    bypasses = int(trace_row["bypasses"])
+    hits_total = hits_exact + hits_semantic
+    eligible_requests = hits_total + misses
+    hit_rate = round(hits_total / eligible_requests, 6) if eligible_requests > 0 else 0.0
+    overall_hit_rate = round(hits_total / total_requests, 6) if total_requests > 0 else 0.0
+
+    return {
+        "window_hours": clamped_hours,
+        "team_id": int(team_id) if team_id is not None else None,
+        "total_requests": total_requests,
+        "eligible_requests": eligible_requests,
+        "hits_exact": hits_exact,
+        "hits_semantic": hits_semantic,
+        "hits_total": hits_total,
+        "misses": misses,
+        "bypasses": bypasses,
+        "hit_rate": hit_rate,
+        "overall_hit_rate": overall_hit_rate,
+        "active_cache_entries": int(cache_row["active_entries"]),
+        "total_cached_hits": int(cache_row["total_cached_hits"]),
+        "embedder_ids": [str(r["embedder_id"]) for r in emb_rows],
+    }
+
+
+@app.get("/api/admin/cache/stats")
+async def get_admin_cache_stats(
+    request: Request,
+    team_id: int | None = None,
+    window_hours: int = 24,
+):
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+    async with request.app.state.db_pool.acquire() as conn:
+        return JSONResponse(content=await _compute_cache_stats(conn, team_id=team_id, window_hours=window_hours))
+
+
 @app.put("/api/eval/policy")
 async def upsert_eval_policy(request: Request) -> JSONResponse:
     _require_eval_hooks(request)
@@ -650,6 +767,17 @@ async def clear_eval_cache(request: Request) -> dict[str, str]:
         await conn.execute("DELETE FROM response_cache")
     logger.info("eval.cache.cleared")
     return {"status": "ok"}
+
+
+@app.get("/api/eval/cache/stats")
+async def get_eval_cache_stats(
+    request: Request,
+    team_id: int | None = None,
+    window_hours: int = 24,
+) -> dict:
+    _require_eval_hooks(request)
+    async with request.app.state.db_pool.acquire() as conn:
+        return await _compute_cache_stats(conn, team_id=team_id, window_hours=window_hours)
 
 
 @app.get("/api/eval/traces")

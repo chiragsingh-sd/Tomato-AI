@@ -18,8 +18,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.adapters import OpenAICompatibleAdapter, ProviderAdapter
 from app.cache import (
-    LocalHashEmbedder,
     ResponseCache,
+    build_embedder,
     compute_cache_key,
     compute_scope_hash,
     is_cache_eligible,
@@ -220,9 +220,18 @@ async def lifespan(app: FastAPI):
     app.state.moderation = HeuristicModerationProvider()
     app.state.providers = providers
     app.state.db_pool = await create_pool(settings.database_url)
+    embedder = build_embedder(
+        provider=settings.embedding_provider,
+        model=settings.embedding_model,
+        dim=settings.embedding_dim,
+        timeout_ms=settings.embedding_timeout_ms,
+        base_url=settings.embedding_base_url,
+        gemini_api_key=settings.gemini_api_key,
+    )
+    app.state.embedder = embedder
     app.state.cache = ResponseCache(
         db_pool=app.state.db_pool,
-        embedder=LocalHashEmbedder(dim=64),
+        embedder=embedder,
         ttl_seconds=settings.cache_ttl_seconds,
         similarity_threshold=settings.cache_similarity_threshold,
     )
@@ -269,6 +278,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        await app.state.embedder.aclose()
         for adapter in app.state.adapters.values():
             await adapter.close()
         await app.state.redis.aclose()

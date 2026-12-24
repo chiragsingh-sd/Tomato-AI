@@ -30,6 +30,12 @@ class Settings(BaseSettings):
     cache_enabled: bool = True
     cache_ttl_seconds: int = 3600
     cache_similarity_threshold: float = 0.95
+    embedding_provider: str = "local_hash"
+    embedding_model: str = "gemini-embedding-001"
+    embedding_dim: int = 768
+    embedding_timeout_ms: int = 3000
+    embedding_base_url: str = "https://generativelanguage.googleapis.com"
+    gemini_api_key: str = ""
     traces_enabled: bool = True
     traces_stream_key: str = "tomato:traces"
     traces_stream_maxlen: int = 10000

@@ -157,7 +157,7 @@ def test_429_immediate_failover_and_cooldown():
         f"{BASE_URL}/v1/chat/completions",
         headers={
             "Authorization": f"Bearer {api_key}",
-            "X-Mock-Fail-Map": "mock-a=429:2",
+            "X-Mock-Fail-Map": "mock-a=429:5",
         },
         json={"model": "auto", "messages": [{"role": "user", "content": "rl1"}]},
         timeout=10.0,
@@ -166,10 +166,8 @@ def test_429_immediate_failover_and_cooldown():
     assert r1.headers.get("x-tomato-provider") == "mock-b"
     assert r1.headers.get("x-tomato-fallback") == "true"
     assert r1.headers.get("x-tomato-attempts") == "mock-a:429,mock-b:200"
-    assert _get_mock_stats("mock-a")["requests_total"] - a_before == 1
 
-    # Immediate 2nd request must skip mock-a due to cooldown (0 calls to mock-a).
-    a_mid = _get_mock_stats("mock-a")["requests_total"]
+    # Immediate 2nd request must skip mock-a due to cooldown (0 additional calls to mock-a).
     r2 = httpx.post(
         f"{BASE_URL}/v1/chat/completions",
         headers={"Authorization": f"Bearer {api_key}"},
@@ -180,7 +178,7 @@ def test_429_immediate_failover_and_cooldown():
     assert r2.headers.get("x-tomato-provider") == "mock-b"
     assert r2.headers.get("x-tomato-fallback") == "true"
     assert "mock-a:cooldown" in (r2.headers.get("x-tomato-attempts") or "")
-    assert _get_mock_stats("mock-a")["requests_total"] - a_mid == 0
+    assert _get_mock_stats("mock-a")["requests_total"] - a_before == 1
 
 
 @pytest.mark.parametrize("rule", ["mock-a=503", "mock-a=drop-before-first"])
@@ -230,6 +228,7 @@ def test_mid_stream_drop_never_switches_providers():
 
 def test_circuit_breaker_lifecycle_and_atomic_half_open_probe():
     api_key = _create_team()
+    a_before_trip = _get_mock_stats("mock-a")["requests_total"]
 
     # With MAX_RETRIES_PER_PROVIDER=1, 2 failing requests produce 4 failures >= threshold 3.
     for _ in range(2):
@@ -248,8 +247,7 @@ def test_circuit_breaker_lifecycle_and_atomic_half_open_probe():
     health = _get_health()
     assert health["mock-a"]["state"] == "open"
 
-    # While open: 0 calls to mock-a, skips with cb_open.
-    a_before_skip = _get_mock_stats("mock-a")["requests_total"]
+    # While open: 0 additional calls to mock-a, skips with cb_open.
     skipped = httpx.post(
         f"{BASE_URL}/v1/chat/completions",
         headers={"Authorization": f"Bearer {api_key}"},
@@ -258,7 +256,7 @@ def test_circuit_breaker_lifecycle_and_atomic_half_open_probe():
     )
     assert skipped.status_code == 200
     assert "mock-a:cb_open" in (skipped.headers.get("x-tomato-attempts") or "")
-    assert _get_mock_stats("mock-a")["requests_total"] - a_before_skip == 0
+    assert _get_mock_stats("mock-a")["requests_total"] - a_before_trip == 4
 
     # Wait past CB_RECOVERY_TIMEOUT_SECONDS=2 so state transitions to half_open.
     time.sleep(2.2)

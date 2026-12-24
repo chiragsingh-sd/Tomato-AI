@@ -10,6 +10,8 @@ services:
       ALLOW_MOCK_HEADERS: "true"
       GROQ_API_KEY: ""
       GEMINI_API_KEY: ""
+      EMBEDDING_PROVIDER: "local_hash"
+      EMBEDDING_DIM: "768"
       # Fast resilience settings for deterministic offline testing.
       CB_FAILURE_THRESHOLD: "3"
       CB_RECOVERY_TIMEOUT_SECONDS: "2"
