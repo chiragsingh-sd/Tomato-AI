@@ -1555,6 +1555,99 @@ async def admin_metrics_overview(
         return JSONResponse(content=await _compute_metrics_overview(conn, team_id=team_id, window_hours=window_hours))
 
 
+@app.get("/api/admin/teams/top-spend-yesterday")
+async def admin_top_spend_yesterday(request: Request):
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+    async with request.app.state.db_pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT
+                team_id,
+                COUNT(*)::bigint AS requests,
+                COALESCE(SUM(prompt_tokens + billable_output_tokens), 0)::bigint AS tokens,
+                COALESCE(SUM(cost_inr), 0)::numeric(18, 6) AS spend_inr
+            FROM request_traces
+            WHERE team_id IS NOT NULL
+              AND created_at >= date_trunc('day', NOW() - INTERVAL '1 day')
+              AND created_at < date_trunc('day', NOW())
+            GROUP BY team_id
+            ORDER BY spend_inr DESC, tokens DESC
+            LIMIT 5
+            """
+        )
+    top = [
+        {
+            "team_id": int(r["team_id"]),
+            "requests": int(r["requests"]),
+            "tokens": int(r["tokens"]),
+            "spend_inr": str(r["spend_inr"]),
+        }
+        for r in rows
+    ]
+    return JSONResponse(
+        content={
+            "window": "yesterday_utc",
+            "top_team": top[0] if top else None,
+            "leaderboard": top,
+        }
+    )
+
+
+@app.get("/api/admin/traces/{trace_id}")
+async def admin_explain_trace(request: Request, trace_id: str):
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+    async with request.app.state.db_pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            SELECT
+                trace_id, team_id, status_code, outcome, requested_model, policy_name,
+                prompt_name, prompt_version, provider, model_id, cache_status,
+                fallback_used, attempts, schema_repair_attempted, schema_repaired,
+                is_stream, latency_ms, prompt_tokens, billable_output_tokens,
+                cost_inr, error_code, redacted_counts, created_at
+            FROM request_traces
+            WHERE trace_id = $1
+            """,
+            trace_id.strip(),
+        )
+    if row is None:
+        return JSONResponse(status_code=404, content={"detail": "Trace not found."})
+    rc = row["redacted_counts"]
+    if isinstance(rc, str):
+        rc = json.loads(rc)
+    return JSONResponse(
+        content={
+            "trace_id": row["trace_id"],
+            "team_id": int(row["team_id"]) if row["team_id"] is not None else None,
+            "status_code": int(row["status_code"]),
+            "outcome": row["outcome"],
+            "requested_model": row["requested_model"],
+            "policy_name": row["policy_name"],
+            "prompt_name": row["prompt_name"],
+            "prompt_version": int(row["prompt_version"]) if row["prompt_version"] is not None else None,
+            "provider": row["provider"],
+            "model_id": row["model_id"],
+            "cache_status": row["cache_status"],
+            "fallback_used": bool(row["fallback_used"]),
+            "attempts": row["attempts"],
+            "schema_repair_attempted": bool(row["schema_repair_attempted"]),
+            "schema_repaired": bool(row["schema_repaired"]),
+            "is_stream": bool(row["is_stream"]),
+            "latency_ms": int(row["latency_ms"]),
+            "prompt_tokens": int(row["prompt_tokens"]),
+            "billable_output_tokens": int(row["billable_output_tokens"]),
+            "cost_inr": str(row["cost_inr"]),
+            "error_code": row["error_code"],
+            "redacted_counts": rc if isinstance(rc, dict) else {},
+            "created_at": row["created_at"].isoformat() if row["created_at"] else None,
+        }
+    )
+
+
 @app.get("/api/eval/metrics/overview")
 async def eval_metrics_overview(
     request: Request,
@@ -1641,9 +1734,7 @@ async def list_eval_providers(request: Request) -> dict[str, list[str]]:
     return {"providers": [p.name for p in request.app.state.providers]}
 
 
-@app.get("/api/eval/providers/health")
-async def get_providers_health(request: Request) -> dict[str, dict]:
-    _require_test_eval_routes(request)
+async def _providers_health_payload(request: Request) -> dict[str, dict]:
     redis: Redis = request.app.state.redis
     now = time.time()
     result: dict[str, dict] = {}
@@ -1669,6 +1760,20 @@ async def get_providers_health(request: Request) -> dict[str, dict]:
             "cooldown_until": cooldown_until,
         }
     return {"providers": result}
+
+
+@app.get("/api/admin/providers/health")
+async def admin_providers_health(request: Request):
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+    return JSONResponse(content=await _providers_health_payload(request))
+
+
+@app.get("/api/eval/providers/health")
+async def get_providers_health(request: Request) -> dict[str, dict]:
+    _require_test_eval_routes(request)
+    return await _providers_health_payload(request)
 
 
 @app.post("/api/eval/providers/health/reset")

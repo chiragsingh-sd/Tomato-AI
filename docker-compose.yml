@@ -149,6 +149,26 @@ services:
       retries: 10
       start_period: 10s
 
+  mcp:
+    build:
+      context: .
+      dockerfile: mcp_server/Dockerfile
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      TOMATO_CONTROL_PLANE_URL: http://control-plane:8000
+      ADMIN_API_KEY: ${ADMIN_API_KEY:-}
+      MCP_API_TOKEN: ${MCP_API_TOKEN:-}
+    depends_on:
+      control-plane:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
   mock-a:
     profiles: ["mock"]
     build:

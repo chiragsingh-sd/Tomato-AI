@@ -1,0 +1,4 @@
+mcp>=1.0,<2
+httpx==0.28.1
+uvicorn[standard]==0.46.0
+starlette>=0.46.0
