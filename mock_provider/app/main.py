@@ -121,6 +121,44 @@ def _pick_tool_name(payload: dict[str, Any], request: Request, last_user: str) -
     return None
 
 
+def _scripted_refund_agent_step(messages: list[dict[str, Any]]) -> tuple[str | None, dict[str, Any] | None, str | None]:
+    """Deterministic multi-turn tool script for [mock_refund_agent] requests."""
+    user_texts = [
+        str(m.get("content", ""))
+        for m in messages
+        if isinstance(m, dict) and m.get("role") == "user" and isinstance(m.get("content"), str)
+    ]
+    if not any("[mock_refund_agent]" in t for t in user_texts):
+        return None, None, None
+    order_match = re.search(r"\bORD-\d+\b", " ".join(user_texts))
+    order_id = order_match.group(0) if order_match else "ORD-1001"
+    tool_msgs = [m for m in messages if isinstance(m, dict) and m.get("role") == "tool"]
+    step = len(tool_msgs)
+    if step == 0:
+        return "lookup_order", {"order_id": order_id}, None
+    if step == 1:
+        return "check_refund_eligibility", {"order_id": order_id}, None
+    if step == 2:
+        try:
+            elig = json.loads(str(tool_msgs[-1].get("content", "{}")))
+        except ValueError:
+            elig = {}
+        if elig.get("eligible"):
+            return "issue_refund", {"order_id": order_id, "amount_inr": elig.get("amount_inr", 0), "reason": "eligible_refund"}, None
+        if elig.get("requires_escalation"):
+            return "escalate_to_human", {"order_id": order_id, "reason": str(elig.get("reason", "high_value"))}, None
+        return None, None, f"Order {order_id} is ineligible for refund: {elig.get('reason', 'unknown')}."
+    try:
+        last_res = json.loads(str(tool_msgs[-1].get("content", "{}")))
+    except ValueError:
+        last_res = {}
+    if last_res.get("issued"):
+        return None, None, f"Refund issued for {order_id} (amount {last_res.get('amount_inr')} INR)."
+    if last_res.get("escalated"):
+        return None, None, f"Order {order_id} escalated to human review ({last_res.get('reason')})."
+    return None, None, f"Order {order_id} resolved: {json.dumps(last_res)}."
+
+
 _INSPECT_PII_RES = (
     re.compile(r"\btmt_[A-Za-z0-9_-]{6,}\b"),
     re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
@@ -353,6 +391,15 @@ async def chat_completions(request: Request):
         # Synthetic upstream-emitted secret so output guardrail tests don't rely on echoing raw user PII.
         echo_text = "upstream leak " + "tmt_" + "EvalOutRedact88" + " and evalout@example.com"
     tool_name = _pick_tool_name(payload, request, echo_text)
+    agent_tool_args: dict[str, Any] | None = None
+    if isinstance(payload.get("tools"), list) and payload["tools"]:
+        ag_tool, ag_args, ag_final = _scripted_refund_agent_step(messages)
+        if ag_tool is not None:
+            tool_name = ag_tool
+            agent_tool_args = ag_args
+        elif ag_final is not None:
+            tool_name = None
+            echo_text = ag_final
     inspect_hdrs = _inspect_headers(payload, request)
 
     completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
@@ -376,7 +423,7 @@ async def chat_completions(request: Request):
         if delay_ms > 0:
             await asyncio.sleep(delay_ms / 1000.0)
         if tool_name is not None:
-            args_json = json.dumps({"echo": echo_text, "provider": PROVIDER_NAME})
+            args_json = json.dumps(agent_tool_args if agent_tool_args is not None else {"echo": echo_text, "provider": PROVIDER_NAME})
             content_body = {
                 "id": completion_id,
                 "object": "chat.completion",
