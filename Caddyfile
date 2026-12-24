@@ -9,6 +9,10 @@
         reverse_proxy control-plane:8000
     }
 
+    handle /dashboard* {
+        reverse_proxy control-plane:8000
+    }
+
     handle {
         respond "Not Found" 404
     }

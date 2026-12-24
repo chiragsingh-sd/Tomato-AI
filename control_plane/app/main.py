@@ -12,7 +12,7 @@ import uuid
 
 import asyncpg
 from fastapi import FastAPI, HTTPException, Request, status
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field, ValidationError
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
@@ -1266,6 +1266,299 @@ async def eval_list_runs(request: Request, limit: int = 25):
 async def eval_get_run(request: Request, run_id: str):
     _require_eval_hooks(request)
     return await _get_eval_run_impl(request, run_id)
+
+
+_DASHBOARD_HTML_PATH = Path(__file__).resolve().parent / "static" / "dashboard.html"
+
+
+@app.get("/dashboard")
+async def serve_dashboard():
+    return FileResponse(_DASHBOARD_HTML_PATH, media_type="text/html; charset=utf-8")
+
+
+async def _compute_metrics_overview(
+    conn,
+    *,
+    team_id: int | None = None,
+    window_hours: int = 24,
+) -> dict:
+    clamped_hours = max(1, min(720, int(window_hours)))
+    where_clause = "WHERE created_at >= NOW() - ($1 * INTERVAL '1 hour')"
+    params: list = [clamped_hours]
+    if team_id is not None:
+        params.append(int(team_id))
+        where_clause += f" AND team_id = ${len(params)}"
+
+    kpi_row = await conn.fetchrow(
+        f"""
+        SELECT
+            COUNT(*)::bigint AS total_requests,
+            COUNT(*) FILTER (WHERE status_code >= 400)::bigint AS error_count,
+            COALESCE(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY latency_ms), 0)::float AS p50_ms,
+            COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY latency_ms), 0)::float AS p95_ms,
+            COALESCE(SUM(cost_inr), 0)::numeric(18, 6) AS total_spend_inr,
+            COALESCE(SUM(prompt_tokens + billable_output_tokens), 0)::bigint AS total_tokens,
+            COUNT(*) FILTER (WHERE fallback_used = true)::bigint AS fallback_count,
+            COUNT(*) FILTER (WHERE schema_repair_attempted = true)::bigint AS schema_repair_count,
+            COUNT(*) FILTER (WHERE outcome = 'output_blocked')::bigint AS guardrail_block_count
+        FROM request_traces
+        {where_clause}
+        """,
+        *params,
+    )
+
+    cache_stats = await _compute_cache_stats(conn, team_id=team_id, window_hours=clamped_hours)
+
+    total_requests = int(kpi_row["total_requests"])
+    error_count = int(kpi_row["error_count"])
+    fallback_count = int(kpi_row["fallback_count"])
+    schema_repair_count = int(kpi_row["schema_repair_count"])
+    guardrail_block_count = int(kpi_row["guardrail_block_count"])
+
+    kpis = {
+        "total_requests": total_requests,
+        "error_count": error_count,
+        "error_rate": round(error_count / total_requests, 6) if total_requests > 0 else 0.0,
+        "p50_ms": round(float(kpi_row["p50_ms"]), 2),
+        "p95_ms": round(float(kpi_row["p95_ms"]), 2),
+        "total_spend_inr": str(kpi_row["total_spend_inr"]),
+        "total_tokens": int(kpi_row["total_tokens"]),
+        "fallback_rate": round(fallback_count / total_requests, 6) if total_requests > 0 else 0.0,
+        "cache_hit_rate": cache_stats["hit_rate"],
+        "cache_overall_hit_rate": cache_stats["overall_hit_rate"],
+        "schema_repair_rate": round(schema_repair_count / total_requests, 6) if total_requests > 0 else 0.0,
+        "guardrail_block_count": guardrail_block_count,
+    }
+
+    team_where = f"WHERE rt.created_at >= NOW() - ($1 * INTERVAL '1 hour')"
+    if team_id is not None:
+        team_where += " AND rt.team_id = $2"
+    team_rows = await conn.fetch(
+        f"""
+        SELECT
+            rt.team_id,
+            COUNT(*)::bigint AS requests,
+            COUNT(*) FILTER (WHERE rt.status_code >= 400)::bigint AS error_count,
+            COALESCE(SUM(rt.cost_inr), 0)::numeric(18, 6) AS spend_inr,
+            COALESCE(SUM(rt.prompt_tokens + rt.billable_output_tokens), 0)::bigint AS tokens,
+            t.budget_inr,
+            t.spent_inr AS spent_inr_lifetime,
+            t.token_budget,
+            t.tokens_used AS tokens_used_lifetime
+        FROM request_traces rt
+        LEFT JOIN teams t ON t.id = rt.team_id
+        {team_where}
+        GROUP BY rt.team_id, t.budget_inr, t.spent_inr, t.token_budget, t.tokens_used
+        ORDER BY spend_inr DESC, requests DESC
+        LIMIT 50
+        """,
+        *params,
+    )
+    spend_by_team = []
+    for r in team_rows:
+        b_inr = float(r["budget_inr"]) if r["budget_inr"] is not None else None
+        s_life = float(r["spent_inr_lifetime"]) if r["spent_inr_lifetime"] is not None else 0.0
+        t_bud = int(r["token_budget"]) if r["token_budget"] is not None else None
+        t_life = int(r["tokens_used_lifetime"]) if r["tokens_used_lifetime"] is not None else 0
+        spend_by_team.append(
+            {
+                "team_id": int(r["team_id"]) if r["team_id"] is not None else None,
+                "requests": int(r["requests"]),
+                "error_count": int(r["error_count"]),
+                "spend_inr": str(r["spend_inr"]),
+                "budget_inr": str(r["budget_inr"]) if r["budget_inr"] is not None else None,
+                "budget_utilization": round(s_life / b_inr, 6) if (b_inr is not None and b_inr > 0) else None,
+                "spent_inr_lifetime": str(r["spent_inr_lifetime"]) if r["spent_inr_lifetime"] is not None else "0",
+                "tokens": int(r["tokens"]),
+                "token_budget": t_bud,
+                "token_utilization": round(t_life / t_bud, 6) if (t_bud is not None and t_bud > 0) else None,
+                "tokens_used_lifetime": t_life,
+            }
+        )
+
+    pm_rows = await conn.fetch(
+        f"""
+        SELECT
+            provider,
+            model_id,
+            COUNT(*)::bigint AS requests,
+            COUNT(*) FILTER (WHERE status_code >= 400)::bigint AS error_count,
+            COALESCE(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY latency_ms), 0)::float AS p50_ms,
+            COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY latency_ms), 0)::float AS p95_ms,
+            COALESCE(SUM(cost_inr), 0)::numeric(18, 6) AS spend_inr,
+            COALESCE(SUM(prompt_tokens + billable_output_tokens), 0)::bigint AS tokens
+        FROM request_traces
+        {where_clause}
+        GROUP BY provider, model_id
+        ORDER BY requests DESC
+        LIMIT 50
+        """,
+        *params,
+    )
+    by_provider_model = [
+        {
+            "provider": r["provider"],
+            "model_id": r["model_id"],
+            "requests": int(r["requests"]),
+            "error_count": int(r["error_count"]),
+            "p50_ms": round(float(r["p50_ms"]), 2),
+            "p95_ms": round(float(r["p95_ms"]), 2),
+            "spend_inr": str(r["spend_inr"]),
+            "tokens": int(r["tokens"]),
+        }
+        for r in pm_rows
+    ]
+
+    pol_rows = await conn.fetch(
+        f"""
+        SELECT
+            COALESCE(policy_name, 'default') AS policy_name,
+            COUNT(*)::bigint AS requests,
+            COUNT(*) FILTER (WHERE status_code >= 400)::bigint AS error_count,
+            COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY latency_ms), 0)::float AS p95_ms,
+            COALESCE(SUM(cost_inr), 0)::numeric(18, 6) AS spend_inr
+        FROM request_traces
+        {where_clause}
+        GROUP BY COALESCE(policy_name, 'default')
+        ORDER BY requests DESC
+        """,
+        *params,
+    )
+    by_policy = [
+        {
+            "policy_name": r["policy_name"],
+            "requests": int(r["requests"]),
+            "error_count": int(r["error_count"]),
+            "p95_ms": round(float(r["p95_ms"]), 2),
+            "spend_inr": str(r["spend_inr"]),
+        }
+        for r in pol_rows
+    ]
+
+    prompt_rows = await conn.fetch(
+        f"""
+        SELECT
+            prompt_name,
+            prompt_version,
+            COUNT(*)::bigint AS requests,
+            COUNT(*) FILTER (WHERE status_code >= 400)::bigint AS error_count,
+            COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY latency_ms), 0)::float AS p95_ms,
+            COALESCE(SUM(cost_inr), 0)::numeric(18, 6) AS spend_inr
+        FROM request_traces
+        {where_clause}
+          AND prompt_name IS NOT NULL
+        GROUP BY prompt_name, prompt_version
+        ORDER BY requests DESC
+        LIMIT 50
+        """,
+        *params,
+    )
+    by_prompt = [
+        {
+            "prompt_name": r["prompt_name"],
+            "prompt_version": int(r["prompt_version"]) if r["prompt_version"] is not None else None,
+            "requests": int(r["requests"]),
+            "error_count": int(r["error_count"]),
+            "p95_ms": round(float(r["p95_ms"]), 2),
+            "spend_inr": str(r["spend_inr"]),
+        }
+        for r in prompt_rows
+    ]
+
+    # Strictly sanitized recent traces: NEVER select prompt_preview or response_preview.
+    trace_rows = await conn.fetch(
+        f"""
+        SELECT
+            trace_id,
+            team_id,
+            status_code,
+            outcome,
+            requested_model,
+            policy_name,
+            prompt_name,
+            prompt_version,
+            provider,
+            model_id,
+            cache_status,
+            fallback_used,
+            schema_repair_attempted,
+            schema_repaired,
+            is_stream,
+            latency_ms,
+            prompt_tokens,
+            billable_output_tokens,
+            cost_inr,
+            error_code,
+            created_at
+        FROM request_traces
+        {where_clause}
+        ORDER BY created_at DESC, id DESC
+        LIMIT 50
+        """,
+        *params,
+    )
+    recent_traces = [
+        {
+            "trace_id": r["trace_id"],
+            "team_id": int(r["team_id"]) if r["team_id"] is not None else None,
+            "status_code": int(r["status_code"]),
+            "outcome": r["outcome"],
+            "requested_model": r["requested_model"],
+            "policy_name": r["policy_name"],
+            "prompt_name": r["prompt_name"],
+            "prompt_version": int(r["prompt_version"]) if r["prompt_version"] is not None else None,
+            "provider": r["provider"],
+            "model_id": r["model_id"],
+            "cache_status": r["cache_status"],
+            "fallback_used": bool(r["fallback_used"]),
+            "schema_repair_attempted": bool(r["schema_repair_attempted"]),
+            "schema_repaired": bool(r["schema_repaired"]),
+            "is_stream": bool(r["is_stream"]),
+            "latency_ms": int(r["latency_ms"]),
+            "prompt_tokens": int(r["prompt_tokens"]),
+            "billable_output_tokens": int(r["billable_output_tokens"]),
+            "cost_inr": str(r["cost_inr"]),
+            "error_code": r["error_code"],
+            "created_at": r["created_at"].isoformat() if r["created_at"] else None,
+        }
+        for r in trace_rows
+    ]
+
+    return {
+        "window_hours": clamped_hours,
+        "team_id": int(team_id) if team_id is not None else None,
+        "kpis": kpis,
+        "cache": cache_stats,
+        "spend_by_team": spend_by_team,
+        "by_provider_model": by_provider_model,
+        "by_policy": by_policy,
+        "by_prompt": by_prompt,
+        "recent_traces": recent_traces,
+    }
+
+
+@app.get("/api/admin/metrics/overview")
+async def admin_metrics_overview(
+    request: Request,
+    team_id: int | None = None,
+    window_hours: int = 24,
+):
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+    async with request.app.state.db_pool.acquire() as conn:
+        return JSONResponse(content=await _compute_metrics_overview(conn, team_id=team_id, window_hours=window_hours))
+
+
+@app.get("/api/eval/metrics/overview")
+async def eval_metrics_overview(
+    request: Request,
+    team_id: int | None = None,
+    window_hours: int = 24,
+):
+    _require_eval_hooks(request)
+    async with request.app.state.db_pool.acquire() as conn:
+        return JSONResponse(content=await _compute_metrics_overview(conn, team_id=team_id, window_hours=window_hours))
 
 
 @app.put("/api/eval/policy")

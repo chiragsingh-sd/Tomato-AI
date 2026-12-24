@@ -1,0 +1,554 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tomato AI Platform — Observability Dashboard</title>
+  <style>
+    :root {
+      --bg: #0f1115;
+      --panel: #171a21;
+      --panel-alt: #1d212b;
+      --border: #2a303d;
+      --text: #e8ecf2;
+      --muted: #98a2b3;
+      --accent: #ef4444;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --info: #38bdf8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      font-size: 14px;
+      line-height: 1.45;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 24px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 16px;
+      letter-spacing: -0.01em;
+    }
+    .dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--accent);
+      display: inline-block;
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    input, select, button {
+      background: var(--panel-alt);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 13px;
+    }
+    button {
+      cursor: pointer;
+      font-weight: 600;
+    }
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    main {
+      max-width: 1360px;
+      margin: 0 auto;
+      padding: 20px 24px 40px;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+    .banner {
+      padding: 10px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .banner.error {
+      border-color: #7f1d1d;
+      background: #2a1215;
+      color: #fca5a5;
+    }
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+      gap: 12px;
+    }
+    .kpi {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+    }
+    .kpi-label {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+    .kpi-value {
+      font-size: 22px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+    }
+    .kpi-sub {
+      font-size: 11px;
+      color: var(--muted);
+      margin-top: 4px;
+      font-variant-numeric: tabular-nums;
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(460px, 1fr));
+      gap: 16px;
+    }
+    section.card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+    }
+    .card-head {
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-weight: 600;
+    }
+    .table-wrap {
+      overflow-x: auto;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.5px;
+      font-variant-numeric: tabular-nums;
+    }
+    th, td {
+      padding: 8px 12px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    th {
+      color: var(--muted);
+      font-weight: 600;
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      background: var(--panel-alt);
+    }
+    tr:last-child td { border-bottom: none; }
+    .badge {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+    }
+    .badge.ok { color: var(--ok); border-color: #14532d; }
+    .badge.err { color: #f87171; border-color: #7f1d1d; }
+    .badge.warn { color: var(--warn); border-color: #78350f; }
+    .empty {
+      padding: 16px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .hidden { display: none; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span class="dot"></span>
+      <span>Tomato AI Platform</span>
+      <span class="badge">Observability</span>
+    </div>
+    <div class="controls">
+      <input id="adminKeyInput" type="password" placeholder="X-Admin-Key (session only)" autocomplete="off">
+      <select id="windowSelect" aria-label="Time window">
+        <option value="1">Last 1h</option>
+        <option value="24" selected>Last 24h</option>
+        <option value="168">Last 7d</option>
+        <option value="720">Last 30d</option>
+      </select>
+      <input id="teamFilter" type="number" min="1" placeholder="Team ID (all)" style="width: 120px;">
+      <button id="refreshBtn" class="primary" type="button">Load / Refresh</button>
+      <button id="clearKeyBtn" type="button">Clear Key</button>
+    </div>
+  </header>
+
+  <main>
+    <div id="statusBanner" class="banner">Enter your X-Admin-Key above to load live metrics. Keys are stored only in browser sessionStorage.</div>
+
+    <div class="kpi-grid" id="kpiGrid"></div>
+
+    <section class="card">
+      <div class="card-head">
+        <span>Cache Breakdown</span>
+        <span id="cacheMeta" class="mono" style="color: var(--muted);"></span>
+      </div>
+      <div id="cacheBreakdown" class="kpi-grid" style="padding: 14px 16px;"></div>
+    </section>
+
+    <div class="grid-2">
+      <section class="card">
+        <div class="card-head"><span>Spend by Team</span></div>
+        <div class="table-wrap" id="teamTableWrap"></div>
+      </section>
+      <section class="card">
+        <div class="card-head"><span>By Provider / Model</span></div>
+        <div class="table-wrap" id="providerTableWrap"></div>
+      </section>
+    </div>
+
+    <div class="grid-2">
+      <section class="card">
+        <div class="card-head"><span>By Routing Policy</span></div>
+        <div class="table-wrap" id="policyTableWrap"></div>
+      </section>
+      <section class="card">
+        <div class="card-head"><span>By Prompt Version</span></div>
+        <div class="table-wrap" id="promptTableWrap"></div>
+      </section>
+    </div>
+
+    <section class="card">
+      <div class="card-head"><span>Eval Matrix Runs</span></div>
+      <div class="table-wrap" id="evalRunsWrap"></div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <span>Recent Traces (Sanitized — no prompts or PII)</span>
+        <span id="traceCount" class="mono" style="color: var(--muted);"></span>
+      </div>
+      <div class="table-wrap" id="tracesWrap"></div>
+    </section>
+  </main>
+
+  <script>
+    (function () {
+      "use strict";
+      const STORAGE_KEY = "tomato_admin_key";
+      const keyInput = document.getElementById("adminKeyInput");
+      const windowSelect = document.getElementById("windowSelect");
+      const teamFilter = document.getElementById("teamFilter");
+      const refreshBtn = document.getElementById("refreshBtn");
+      const clearKeyBtn = document.getElementById("clearKeyBtn");
+      const statusBanner = document.getElementById("statusBanner");
+
+      function setBanner(msg, isError) {
+        statusBanner.textContent = msg;
+        statusBanner.className = isError ? "banner error" : "banner";
+      }
+
+      function clearNode(node) {
+        while (node.firstChild) {
+          node.removeChild(node.firstChild);
+        }
+      }
+
+      function fmtPct(v) {
+        const n = Number(v || 0);
+        return (n * 100).toFixed(1) + "%";
+      }
+
+      function fmtInr(v) {
+        const n = Number(v || 0);
+        return "\u20B9" + n.toFixed(4);
+      }
+
+      function makeSvgBar(ratio, color) {
+        const clamped = Math.max(0, Math.min(1, Number(ratio || 0)));
+        const width = Math.round(clamped * 80);
+        const svgNS = "http://www.w3.org/2000/svg";
+        const svg = document.createElementNS(svgNS, "svg");
+        svg.setAttribute("width", "80");
+        svg.setAttribute("height", "8");
+        svg.setAttribute("viewBox", "0 0 80 8");
+        const bg = document.createElementNS(svgNS, "rect");
+        bg.setAttribute("width", "80");
+        bg.setAttribute("height", "8");
+        bg.setAttribute("rx", "4");
+        bg.setAttribute("fill", "#2a303d");
+        const fg = document.createElementNS(svgNS, "rect");
+        fg.setAttribute("width", String(width));
+        fg.setAttribute("height", "8");
+        fg.setAttribute("rx", "4");
+        fg.setAttribute("fill", color);
+        svg.appendChild(bg);
+        svg.appendChild(fg);
+        return svg;
+      }
+
+      function addKpiCard(container, label, value, sub) {
+        const card = document.createElement("div");
+        card.className = "kpi";
+        const l = document.createElement("div");
+        l.className = "kpi-label";
+        l.textContent = label;
+        const v = document.createElement("div");
+        v.className = "kpi-value";
+        v.textContent = value;
+        card.appendChild(l);
+        card.appendChild(v);
+        if (sub) {
+          const s = document.createElement("div");
+          s.className = "kpi-sub";
+          s.textContent = sub;
+          card.appendChild(s);
+        }
+        container.appendChild(card);
+      }
+
+      function renderTable(container, headers, rows) {
+        clearNode(container);
+        if (!rows || rows.length === 0) {
+          const empty = document.createElement("div");
+          empty.className = "empty";
+          empty.textContent = "No data in selected window.";
+          container.appendChild(empty);
+          return;
+        }
+        const table = document.createElement("table");
+        const thead = document.createElement("thead");
+        const htr = document.createElement("tr");
+        headers.forEach(function (h) {
+          const th = document.createElement("th");
+          th.textContent = h;
+          htr.appendChild(th);
+        });
+        thead.appendChild(htr);
+        table.appendChild(thead);
+
+        const tbody = document.createElement("tbody");
+        rows.forEach(function (cells) {
+          const tr = document.createElement("tr");
+          cells.forEach(function (cell) {
+            const td = document.createElement("td");
+            if (cell instanceof Node) {
+              td.appendChild(cell);
+            } else {
+              td.textContent = cell === null || cell === undefined ? "-" : String(cell);
+            }
+            tr.appendChild(td);
+          });
+          tbody.appendChild(tr);
+        });
+        table.appendChild(tbody);
+        container.appendChild(table);
+      }
+
+      function badge(text, cls) {
+        const span = document.createElement("span");
+        span.className = "badge " + (cls || "");
+        span.textContent = text;
+        return span;
+      }
+
+      function renderOverview(data) {
+        const kpis = data.kpis || {};
+        const cache = data.cache || {};
+        const kpiGrid = document.getElementById("kpiGrid");
+        clearNode(kpiGrid);
+        addKpiCard(kpiGrid, "Requests", String(kpis.total_requests || 0), "Errors: " + String(kpis.error_count || 0));
+        addKpiCard(kpiGrid, "Error Rate", fmtPct(kpis.error_rate), "status >= 400");
+        addKpiCard(kpiGrid, "Latency p50", String(kpis.p50_ms || 0) + " ms", "median");
+        addKpiCard(kpiGrid, "Latency p95", String(kpis.p95_ms || 0) + " ms", "tail");
+        addKpiCard(kpiGrid, "Spend (INR)", fmtInr(kpis.total_spend_inr), "Tokens: " + String(kpis.total_tokens || 0));
+        addKpiCard(kpiGrid, "Cache Hit Rate", fmtPct(kpis.cache_hit_rate), "Overall: " + fmtPct(kpis.cache_overall_hit_rate));
+        addKpiCard(kpiGrid, "Fallback Rate", fmtPct(kpis.fallback_rate), "Schema repair: " + fmtPct(kpis.schema_repair_rate));
+        addKpiCard(kpiGrid, "Guardrail Blocks", String(kpis.guardrail_block_count || 0), "output_blocked");
+
+        const cacheGrid = document.getElementById("cacheBreakdown");
+        clearNode(cacheGrid);
+        addKpiCard(cacheGrid, "hits_exact", String(cache.hits_exact || 0));
+        addKpiCard(cacheGrid, "hits_semantic", String(cache.hits_semantic || 0));
+        addKpiCard(cacheGrid, "hits_total", String(cache.hits_total || 0));
+        addKpiCard(cacheGrid, "misses", String(cache.misses || 0));
+        addKpiCard(cacheGrid, "bypasses", String(cache.bypasses || 0));
+        addKpiCard(cacheGrid, "active_cache_entries", String(cache.active_cache_entries || 0));
+        document.getElementById("cacheMeta").textContent = "embedders: " + ((cache.embedder_ids || []).join(", ") || "none");
+
+        const teams = data.spend_by_team || [];
+        renderTable(
+          document.getElementById("teamTableWrap"),
+          ["Team", "Reqs", "Errs", "Spend", "Budget", "Util", "Tokens"],
+          teams.map(function (t) {
+            return [
+              "#" + String(t.team_id),
+              t.requests,
+              t.error_count,
+              fmtInr(t.spend_inr),
+              t.budget_inr === null ? "unlim" : fmtInr(t.budget_inr),
+              t.budget_utilization === null ? "-" : makeSvgBar(t.budget_utilization, t.budget_utilization > 0.85 ? "#ef4444" : "#22c55e"),
+              t.tokens,
+            ];
+          })
+        );
+
+        const pm = data.by_provider_model || [];
+        const maxPm = Math.max(1, ...pm.map(function (r) { return Number(r.requests || 0); }));
+        renderTable(
+          document.getElementById("providerTableWrap"),
+          ["Provider", "Model", "Reqs", "Share", "p95", "Spend"],
+          pm.map(function (r) {
+            return [
+              r.provider || "-",
+              r.model_id || "-",
+              r.requests,
+              makeSvgBar(Number(r.requests || 0) / maxPm, "#38bdf8"),
+              String(r.p95_ms || 0) + " ms",
+              fmtInr(r.spend_inr),
+            ];
+          })
+        );
+
+        const pol = data.by_policy || [];
+        renderTable(
+          document.getElementById("policyTableWrap"),
+          ["Policy", "Reqs", "Errs", "p95", "Spend"],
+          pol.map(function (r) {
+            return [r.policy_name || "default", r.requests, r.error_count, String(r.p95_ms || 0) + " ms", fmtInr(r.spend_inr)];
+          })
+        );
+
+        const prompts = data.by_prompt || [];
+        renderTable(
+          document.getElementById("promptTableWrap"),
+          ["Prompt", "Version", "Reqs", "Errs", "p95", "Spend"],
+          prompts.map(function (r) {
+            return [r.prompt_name || "-", r.prompt_version === null ? "-" : "v" + String(r.prompt_version), r.requests, r.error_count, String(r.p95_ms || 0) + " ms", fmtInr(r.spend_inr)];
+          })
+        );
+
+        const traces = data.recent_traces || [];
+        document.getElementById("traceCount").textContent = String(traces.length) + " rows";
+        renderTable(
+          document.getElementById("tracesWrap"),
+          ["Time", "Status", "Outcome", "Team", "Policy", "Prompt", "Provider / Model", "Cache", "Latency", "Cost"],
+          traces.map(function (t) {
+            const st = Number(t.status_code || 0);
+            const cls = st >= 500 ? "err" : (st >= 400 ? "warn" : "ok");
+            const pLabel = t.prompt_name ? (t.prompt_name + (t.prompt_version ? "@v" + t.prompt_version : "")) : "-";
+            const pmLabel = (t.provider || "-") + " / " + (t.model_id || "-");
+            const ts = t.created_at ? t.created_at.slice(11, 19) : "-";
+            return [
+              ts,
+              badge(String(st), cls),
+              t.outcome || "-",
+              t.team_id === null ? "-" : "#" + String(t.team_id),
+              t.policy_name || "-",
+              pLabel,
+              pmLabel,
+              t.cache_status || "-",
+              String(t.latency_ms || 0) + " ms",
+              fmtInr(t.cost_inr),
+            ];
+          })
+        );
+      }
+
+      function renderEvalRuns(data) {
+        const runs = (data && data.runs) ? data.runs : [];
+        renderTable(
+          document.getElementById("evalRunsWrap"),
+          ["Run ID", "Status", "Prompt", "Versions", "Models", "Best Accuracy", "Lowest Cost"],
+          runs.map(function (r) {
+            const sum = r.summary || {};
+            const best = sum.best_accuracy ? ("v" + sum.best_accuracy.prompt_version + " " + sum.best_accuracy.model + " (" + fmtPct(sum.best_accuracy.accuracy) + ")") : "-";
+            const low = sum.lowest_cost ? ("v" + sum.lowest_cost.prompt_version + " " + sum.lowest_cost.model + " (" + fmtInr(sum.lowest_cost.total_cost_inr) + ")") : "-";
+            const cls = r.status === "completed" ? "ok" : (r.status === "failed" ? "err" : "warn");
+            return [
+              r.id,
+              badge(r.status, cls),
+              r.prompt_name,
+              (r.prompt_versions || []).map(function (v) { return "v" + v; }).join(", "),
+              (r.models || []).join(", "),
+              best,
+              low,
+            ];
+          })
+        );
+      }
+
+      async function loadAll() {
+        const key = (keyInput.value || sessionStorage.getItem(STORAGE_KEY) || "").trim();
+        if (!key) {
+          setBanner("Please enter X-Admin-Key to load dashboard metrics.", true);
+          return;
+        }
+        sessionStorage.setItem(STORAGE_KEY, key);
+        const params = new URLSearchParams();
+        params.set("window_hours", windowSelect.value || "24");
+        if (teamFilter.value.trim()) {
+          params.set("team_id", teamFilter.value.trim());
+        }
+        const headers = { "X-Admin-Key": key };
+        try {
+          const [mResp, eResp] = await Promise.all([
+            fetch("/api/admin/metrics/overview?" + params.toString(), { headers: headers }),
+            fetch("/api/admin/evals/runs?limit=15", { headers: headers }),
+          ]);
+          if (!mResp.ok) {
+            setBanner("Metrics request failed (HTTP " + String(mResp.status) + "). Check X-Admin-Key.", true);
+            return;
+          }
+          const mData = await mResp.json();
+          renderOverview(mData);
+          if (eResp.ok) {
+            renderEvalRuns(await eResp.json());
+          }
+          setBanner("Updated at " + new Date().toLocaleTimeString() + " (window: " + String(mData.window_hours) + "h).", false);
+        } catch (err) {
+          setBanner("Network error while fetching metrics.", true);
+        }
+      }
+
+      const saved = sessionStorage.getItem(STORAGE_KEY);
+      if (saved) {
+        keyInput.value = saved;
+        loadAll();
+      }
+      refreshBtn.addEventListener("click", loadAll);
+      clearKeyBtn.addEventListener("click", function () {
+        sessionStorage.removeItem(STORAGE_KEY);
+        keyInput.value = "";
+        setBanner("Cleared X-Admin-Key from sessionStorage.", false);
+      });
+    })();
+  </script>
+</body>
+</html>
