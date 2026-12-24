@@ -5,6 +5,7 @@ from decimal import Decimal
 import hashlib
 import json
 import logging
+import random
 import re
 import time
 from typing import Any
@@ -114,6 +115,109 @@ _STREAM_PREVIEW_BUFFER_MAX = 2048
 
 def _sanitize_for_log(value: str, max_len: int = 64) -> str:
     return _UNSAFE_LOG_CHARS.sub("", value)[:max_len]
+
+
+_SHADOW_SEMAPHORE = asyncio.Semaphore(4)
+_SHADOW_TASKS: set[asyncio.Task[Any]] = set()
+
+
+async def _run_shadow_call(
+    *,
+    db_pool,
+    usd_to_inr_rate: Decimal,
+    adapter: ProviderAdapter,
+    shadow_provider: str,
+    shadow_model: str,
+    payload: dict[str, Any],
+    trace_id: str,
+    team_id: int,
+    primary_provider: str,
+    primary_model: str,
+    primary_latency_ms: int,
+    primary_cost_inr: Decimal,
+    primary_text: str | None,
+) -> None:
+    """Execute one bounded, non-blocking shadow call and record cost + comparison."""
+    acquired = False
+    try:
+        try:
+            await asyncio.wait_for(_SHADOW_SEMAPHORE.acquire(), timeout=0.05)
+            acquired = True
+        except asyncio.TimeoutError:
+            logger.info("shadow.dropped_saturated trace_id=%s", trace_id)
+            return
+
+        shadow_payload = dict(payload)
+        shadow_payload["model"] = shadow_model
+        shadow_payload["stream"] = False
+        shadow_payload.pop("stream_options", None)
+
+        t0 = time.monotonic()
+        result = await adapter.chat_completion(
+            payload=shadow_payload,
+            resolved_model=shadow_model,
+            passthrough_headers={},
+            request_timeout_seconds=5.0,
+        )
+        shadow_latency_ms = max(0, int((time.monotonic() - t0) * 1000))
+
+        shadow_prompt_tokens = 0
+        shadow_billable_tokens = 0
+        shadow_cost_inr = Decimal("0")
+        response_match: bool | None = None
+        error_code: str | None = None
+
+        if result.status_code == 200 and isinstance(result.body, dict):
+            usage = result.body.get("usage") if isinstance(result.body.get("usage"), dict) else None
+            shadow_prompt_tokens, shadow_billable_tokens, shadow_cost_inr = await _record_usage_ledger(
+                db_pool,
+                usd_to_inr_rate,
+                f"{trace_id}:shadow",
+                team_id,
+                shadow_provider,
+                shadow_model,
+                usage,
+            )
+            shadow_text = extract_response_text(result.body)
+            if primary_text is not None and shadow_text is not None:
+                response_match = primary_text.strip() == shadow_text.strip()
+        else:
+            error_code = result.error_code or f"http_{result.status_code}"
+
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO shadow_runs (
+                    trace_id, team_id,
+                    primary_provider, primary_model, primary_latency_ms, primary_cost_inr,
+                    shadow_provider, shadow_model, shadow_status_code, shadow_latency_ms,
+                    shadow_prompt_tokens, shadow_billable_output_tokens, shadow_cost_inr,
+                    response_match, error_code
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+                ON CONFLICT (trace_id) DO NOTHING
+                """,
+                trace_id,
+                team_id,
+                primary_provider,
+                primary_model,
+                primary_latency_ms,
+                primary_cost_inr,
+                shadow_provider,
+                shadow_model,
+                result.status_code,
+                shadow_latency_ms,
+                shadow_prompt_tokens,
+                shadow_billable_tokens,
+                shadow_cost_inr,
+                response_match,
+                error_code,
+            )
+    except Exception:
+        logger.warning("shadow.call_failed trace_id=%s", trace_id, exc_info=True)
+    finally:
+        if acquired:
+            _SHADOW_SEMAPHORE.release()
 
 
 def _tomato_headers(
@@ -1731,6 +1835,50 @@ async def chat_completions(request: Request):
                             )
                             or None,
                         )
+                        try:
+                            async with request.app.state.db_pool.acquire() as conn:
+                                shadow_cfg = await conn.fetchrow(
+                                    """
+                                    SELECT candidate_provider, candidate_model, sample_rate
+                                    FROM shadow_configs
+                                    WHERE active = true AND (team_id = $1 OR team_id IS NULL)
+                                    ORDER BY team_id NULLS LAST, id DESC
+                                    LIMIT 1
+                                    """,
+                                    team_id,
+                                )
+                        except Exception:
+                            shadow_cfg = None
+                        if shadow_cfg is not None:
+                            s_prov = str(shadow_cfg["candidate_provider"])
+                            s_mod = str(shadow_cfg["candidate_model"])
+                            s_rate = float(shadow_cfg["sample_rate"])
+                            s_adapter = request.app.state.adapters.get(s_prov)
+                            if (
+                                s_adapter is not None
+                                and s_prov not in chaos_fail_providers
+                                and random.random() < s_rate
+                            ):
+                                task = asyncio.create_task(
+                                    _run_shadow_call(
+                                        db_pool=request.app.state.db_pool,
+                                        usd_to_inr_rate=request.app.state.usd_to_inr_rate,
+                                        adapter=s_adapter,
+                                        shadow_provider=s_prov,
+                                        shadow_model=s_mod,
+                                        payload=payload,
+                                        trace_id=trace_id,
+                                        team_id=team_id,
+                                        primary_provider=provider.name,
+                                        primary_model=resolved_model,
+                                        primary_latency_ms=int((time.monotonic() - req_start) * 1000),
+                                        primary_cost_inr=cost_inr,
+                                        primary_text=extract_response_text(response_body),
+                                    )
+                                )
+                                _SHADOW_TASKS.add(task)
+                                task.add_done_callback(_SHADOW_TASKS.discard)
+
                         resp_headers = {
                             **_tomato_headers(
                                 trace_id,

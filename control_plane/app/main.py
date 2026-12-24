@@ -82,6 +82,13 @@ class ABExperimentCreateRequest(BaseModel):
     weight_b: int = Field(default=50, ge=0, le=100)
 
 
+class ShadowConfigCreateRequest(BaseModel):
+    team_id: int | None = None
+    candidate_provider: str = Field(min_length=1)
+    candidate_model: str = Field(min_length=1)
+    sample_rate: float = Field(default=1.0, ge=0.0, le=1.0, allow_inf_nan=False)
+
+
 def _sanitized_validation_response(exc: ValidationError) -> JSONResponse:
     sanitized_errors = [
         {k: v for k, v in err.items() if k != "input"}
@@ -1777,6 +1784,142 @@ async def admin_ab_comparison(experiment_id: str, request: Request) -> JSONRespo
     )
 
 
+@app.post("/api/admin/shadow/configs", status_code=status.HTTP_201_CREATED)
+async def admin_create_shadow_config(request: Request) -> JSONResponse:
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+    try:
+        payload = ShadowConfigCreateRequest.model_validate_json(await request.body())
+    except ValidationError as exc:
+        return _sanitized_validation_response(exc)
+
+    providers_by_name = {p.name: p for p in request.app.state.providers}
+    prov = providers_by_name.get(payload.candidate_provider)
+    if prov is None:
+        return JSONResponse(status_code=400, content={"detail": f"Unknown provider '{payload.candidate_provider}'"})
+    if payload.candidate_model not in prov.models:
+        return JSONResponse(
+            status_code=400,
+            content={"detail": f"Model '{payload.candidate_model}' not configured for provider '{payload.candidate_provider}'"},
+        )
+
+    async with request.app.state.db_pool.acquire() as conn:
+        if payload.team_id is not None:
+            t_ok = await conn.fetchval("SELECT 1 FROM teams WHERE id = $1", payload.team_id)
+            if not t_ok:
+                return JSONResponse(status_code=404, content={"detail": "Team not found"})
+        cfg_id = await conn.fetchval(
+            """
+            INSERT INTO shadow_configs (team_id, candidate_provider, candidate_model, sample_rate, active)
+            VALUES ($1, $2, $3, $4, true)
+            RETURNING id
+            """,
+            payload.team_id,
+            payload.candidate_provider,
+            payload.candidate_model,
+            Decimal(f"{payload.sample_rate:.4f}"),
+        )
+    return JSONResponse(
+        status_code=status.HTTP_201_CREATED,
+        content={
+            "id": int(cfg_id),
+            "team_id": payload.team_id,
+            "candidate_provider": payload.candidate_provider,
+            "candidate_model": payload.candidate_model,
+            "sample_rate": payload.sample_rate,
+            "active": True,
+        },
+    )
+
+
+@app.post("/api/admin/shadow/configs/{config_id}/deactivate")
+async def admin_deactivate_shadow_config(config_id: str, request: Request) -> JSONResponse:
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+    try:
+        cfg_id = int(config_id)
+    except ValueError:
+        return JSONResponse(status_code=400, content={"detail": "Invalid config_id"})
+    async with request.app.state.db_pool.acquire() as conn:
+        updated = await conn.fetchval(
+            "UPDATE shadow_configs SET active = false WHERE id = $1 RETURNING id",
+            cfg_id,
+        )
+    if updated is None:
+        return JSONResponse(status_code=404, content={"detail": "Shadow config not found"})
+    return JSONResponse(content={"id": int(updated), "active": False})
+
+
+@app.get("/api/admin/shadow/report")
+async def admin_shadow_report(request: Request, team_id: int | None = None) -> JSONResponse:
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+
+    where = ""
+    params: list[object] = []
+    if team_id is not None:
+        where = "WHERE team_id = $1"
+        params.append(int(team_id))
+
+    async with request.app.state.db_pool.acquire() as conn:
+        summary = await conn.fetchrow(
+            f"""
+            SELECT COUNT(*)::int AS total_runs,
+                   COUNT(*) FILTER (WHERE shadow_status_code = 200)::int AS succeeded_runs,
+                   COUNT(*) FILTER (WHERE shadow_status_code IS DISTINCT FROM 200)::int AS failed_runs,
+                   COALESCE(AVG(CASE WHEN response_match IS TRUE THEN 1.0 WHEN response_match IS FALSE THEN 0.0 END), 0)::float8 AS match_rate,
+                   COALESCE(AVG(primary_latency_ms), 0)::float8 AS primary_avg_latency_ms,
+                   COALESCE(AVG(shadow_latency_ms), 0)::float8 AS shadow_avg_latency_ms,
+                   COALESCE(SUM(primary_cost_inr), 0)::float8 AS primary_total_cost_inr,
+                   COALESCE(SUM(shadow_cost_inr), 0)::float8 AS shadow_total_cost_inr
+            FROM shadow_runs
+            {where}
+            """,
+            *params,
+        )
+        by_model = await conn.fetch(
+            f"""
+            SELECT shadow_provider, shadow_model,
+                   COUNT(*)::int AS runs,
+                   COUNT(*) FILTER (WHERE shadow_status_code = 200)::int AS succeeded,
+                   COALESCE(AVG(shadow_latency_ms), 0)::float8 AS avg_latency_ms,
+                   COALESCE(SUM(shadow_cost_inr), 0)::float8 AS total_cost_inr
+            FROM shadow_runs
+            {where}
+            GROUP BY shadow_provider, shadow_model
+            ORDER BY runs DESC
+            """,
+            *params,
+        )
+
+    return JSONResponse(
+        content={
+            "total_runs": int(summary["total_runs"]),
+            "succeeded_runs": int(summary["succeeded_runs"]),
+            "failed_runs": int(summary["failed_runs"]),
+            "match_rate": round(float(summary["match_rate"]), 3),
+            "primary_avg_latency_ms": round(float(summary["primary_avg_latency_ms"]), 2),
+            "shadow_avg_latency_ms": round(float(summary["shadow_avg_latency_ms"]), 2),
+            "primary_total_cost_inr": round(float(summary["primary_total_cost_inr"]), 6),
+            "shadow_total_cost_inr": round(float(summary["shadow_total_cost_inr"]), 6),
+            "by_model": [
+                {
+                    "provider": r["shadow_provider"],
+                    "model": r["shadow_model"],
+                    "runs": int(r["runs"]),
+                    "succeeded": int(r["succeeded"]),
+                    "avg_latency_ms": round(float(r["avg_latency_ms"]), 2),
+                    "total_cost_inr": round(float(r["total_cost_inr"]), 6),
+                }
+                for r in by_model
+            ],
+        }
+    )
+
+
 async def _compute_metrics_overview(
     conn,
     *,
@@ -2403,6 +2546,142 @@ async def admin_ab_comparison(experiment_id: str, request: Request) -> JSONRespo
             "name": exp["name"],
             "active": bool(exp["active"]),
             "variants": variants,
+        }
+    )
+
+
+@app.post("/api/admin/shadow/configs", status_code=status.HTTP_201_CREATED)
+async def admin_create_shadow_config(request: Request) -> JSONResponse:
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+    try:
+        payload = ShadowConfigCreateRequest.model_validate_json(await request.body())
+    except ValidationError as exc:
+        return _sanitized_validation_response(exc)
+
+    providers_by_name = {p.name: p for p in request.app.state.providers}
+    prov = providers_by_name.get(payload.candidate_provider)
+    if prov is None:
+        return JSONResponse(status_code=400, content={"detail": f"Unknown provider '{payload.candidate_provider}'"})
+    if payload.candidate_model not in prov.models:
+        return JSONResponse(
+            status_code=400,
+            content={"detail": f"Model '{payload.candidate_model}' not configured for provider '{payload.candidate_provider}'"},
+        )
+
+    async with request.app.state.db_pool.acquire() as conn:
+        if payload.team_id is not None:
+            t_ok = await conn.fetchval("SELECT 1 FROM teams WHERE id = $1", payload.team_id)
+            if not t_ok:
+                return JSONResponse(status_code=404, content={"detail": "Team not found"})
+        cfg_id = await conn.fetchval(
+            """
+            INSERT INTO shadow_configs (team_id, candidate_provider, candidate_model, sample_rate, active)
+            VALUES ($1, $2, $3, $4, true)
+            RETURNING id
+            """,
+            payload.team_id,
+            payload.candidate_provider,
+            payload.candidate_model,
+            Decimal(f"{payload.sample_rate:.4f}"),
+        )
+    return JSONResponse(
+        status_code=status.HTTP_201_CREATED,
+        content={
+            "id": int(cfg_id),
+            "team_id": payload.team_id,
+            "candidate_provider": payload.candidate_provider,
+            "candidate_model": payload.candidate_model,
+            "sample_rate": payload.sample_rate,
+            "active": True,
+        },
+    )
+
+
+@app.post("/api/admin/shadow/configs/{config_id}/deactivate")
+async def admin_deactivate_shadow_config(config_id: str, request: Request) -> JSONResponse:
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+    try:
+        cfg_id = int(config_id)
+    except ValueError:
+        return JSONResponse(status_code=400, content={"detail": "Invalid config_id"})
+    async with request.app.state.db_pool.acquire() as conn:
+        updated = await conn.fetchval(
+            "UPDATE shadow_configs SET active = false WHERE id = $1 RETURNING id",
+            cfg_id,
+        )
+    if updated is None:
+        return JSONResponse(status_code=404, content={"detail": "Shadow config not found"})
+    return JSONResponse(content={"id": int(updated), "active": False})
+
+
+@app.get("/api/admin/shadow/report")
+async def admin_shadow_report(request: Request, team_id: int | None = None) -> JSONResponse:
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+
+    where = ""
+    params: list[object] = []
+    if team_id is not None:
+        where = "WHERE team_id = $1"
+        params.append(int(team_id))
+
+    async with request.app.state.db_pool.acquire() as conn:
+        summary = await conn.fetchrow(
+            f"""
+            SELECT COUNT(*)::int AS total_runs,
+                   COUNT(*) FILTER (WHERE shadow_status_code = 200)::int AS succeeded_runs,
+                   COUNT(*) FILTER (WHERE shadow_status_code IS DISTINCT FROM 200)::int AS failed_runs,
+                   COALESCE(AVG(CASE WHEN response_match IS TRUE THEN 1.0 WHEN response_match IS FALSE THEN 0.0 END), 0)::float8 AS match_rate,
+                   COALESCE(AVG(primary_latency_ms), 0)::float8 AS primary_avg_latency_ms,
+                   COALESCE(AVG(shadow_latency_ms), 0)::float8 AS shadow_avg_latency_ms,
+                   COALESCE(SUM(primary_cost_inr), 0)::float8 AS primary_total_cost_inr,
+                   COALESCE(SUM(shadow_cost_inr), 0)::float8 AS shadow_total_cost_inr
+            FROM shadow_runs
+            {where}
+            """,
+            *params,
+        )
+        by_model = await conn.fetch(
+            f"""
+            SELECT shadow_provider, shadow_model,
+                   COUNT(*)::int AS runs,
+                   COUNT(*) FILTER (WHERE shadow_status_code = 200)::int AS succeeded,
+                   COALESCE(AVG(shadow_latency_ms), 0)::float8 AS avg_latency_ms,
+                   COALESCE(SUM(shadow_cost_inr), 0)::float8 AS total_cost_inr
+            FROM shadow_runs
+            {where}
+            GROUP BY shadow_provider, shadow_model
+            ORDER BY runs DESC
+            """,
+            *params,
+        )
+
+    return JSONResponse(
+        content={
+            "total_runs": int(summary["total_runs"]),
+            "succeeded_runs": int(summary["succeeded_runs"]),
+            "failed_runs": int(summary["failed_runs"]),
+            "match_rate": round(float(summary["match_rate"]), 3),
+            "primary_avg_latency_ms": round(float(summary["primary_avg_latency_ms"]), 2),
+            "shadow_avg_latency_ms": round(float(summary["shadow_avg_latency_ms"]), 2),
+            "primary_total_cost_inr": round(float(summary["primary_total_cost_inr"]), 6),
+            "shadow_total_cost_inr": round(float(summary["shadow_total_cost_inr"]), 6),
+            "by_model": [
+                {
+                    "provider": r["shadow_provider"],
+                    "model": r["shadow_model"],
+                    "runs": int(r["runs"]),
+                    "succeeded": int(r["succeeded"]),
+                    "avg_latency_ms": round(float(r["avg_latency_ms"]), 2),
+                    "total_cost_inr": round(float(r["total_cost_inr"]), 6),
+                }
+                for r in by_model
+            ],
         }
     )
 
