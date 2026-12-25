@@ -26,3 +26,5 @@ REVIEW_PACK.local.md
 Thumbs.db
 .vscode/
 .idea/
+.neon
+node_modules/
