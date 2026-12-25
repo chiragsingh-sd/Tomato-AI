@@ -78,25 +78,35 @@ async def run_load_test(
     total_requests: int,
     stream: bool,
     baseline_url: str | None = None,
+    num_teams: int = 1,
 ) -> dict[str, Any]:
     clean_base = base_url.rstrip("/")
-    team_id: int | None = None
-    if not api_key:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            r = await client.post(
-                f"{clean_base}/api/eval/team",
-                json={"rpm": 120, "budget_inr": 100.0, "token_budget": 100_000},
-            )
-            if r.status_code != 200:
-                raise RuntimeError(f"Failed to create load-test eval team: HTTP {r.status_code}")
-            d = r.json()
-            team_id = int(d["team_id"])
-            api_key = d["api_key"]
+    team_ids: list[int] = []
+    api_keys: list[str] = []
+    if api_key:
+        api_keys = [api_key]
+    else:
+        count = max(1, int(num_teams))
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            for _ in range(count):
+                r = await client.post(
+                    f"{clean_base}/api/eval/team",
+                    json={"rpm": 120, "budget_inr": 100.0, "token_budget": 100_000},
+                )
+                if r.status_code != 200:
+                    raise RuntimeError(f"Failed to create load-test eval team: HTTP {r.status_code}")
+                d = r.json()
+                team_ids.append(int(d["team_id"]))
+                api_keys.append(d["api_key"])
 
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "X-Tomato-Cache-Control": "no-cache",
-    }
+    team_id: int | None = team_ids[0] if len(team_ids) == 1 else None
+    headers_pool = [
+        {
+            "Authorization": f"Bearer {k}",
+            "X-Tomato-Cache-Control": "no-cache",
+        }
+        for k in api_keys
+    ]
     body = {
         "model": "mock-a-model",
         "stream": stream,
@@ -111,12 +121,18 @@ async def run_load_test(
     # Warmup 5 sequential/small requests so connection pool & DB/Redis are warm
     async with httpx.AsyncClient(timeout=30.0, limits=limits) as client:
         await asyncio.gather(
-            *[_one_request(client, sem, f"{clean_base}/v1/chat/completions", headers, body, stream) for _ in range(min(5, concurrency))]
+            *[
+                _one_request(client, sem, f"{clean_base}/v1/chat/completions", headers_pool[i % len(headers_pool)], body, stream)
+                for i in range(min(5, concurrency))
+            ]
         )
 
         wall_t0 = time.perf_counter()
         samples = await asyncio.gather(
-            *[_one_request(client, sem, f"{clean_base}/v1/chat/completions", headers, body, stream) for _ in range(total_requests)]
+            *[
+                _one_request(client, sem, f"{clean_base}/v1/chat/completions", headers_pool[i % len(headers_pool)], body, stream)
+                for i in range(total_requests)
+            ]
         )
         wall_s = max(0.001, time.perf_counter() - wall_t0)
 
@@ -142,6 +158,7 @@ async def run_load_test(
 
     return {
         "team_id": team_id,
+        "num_teams": len(api_keys),
         "concurrency": concurrency,
         "total_requests": total_requests,
         "stream": stream,
@@ -170,6 +187,7 @@ def main() -> int:
     parser.add_argument("--stream", action="store_true", default=True)
     parser.add_argument("--no-stream", dest="stream", action="store_false")
     parser.add_argument("--baseline-url", default=None, help="Optional direct mock URL for overhead subtraction")
+    parser.add_argument("--num-teams", type=int, default=1, help="Number of isolated eval teams when --api-key is omitted (default: 1)")
     args = parser.parse_args()
 
     report = asyncio.run(
@@ -180,6 +198,7 @@ def main() -> int:
             total_requests=args.requests,
             stream=args.stream,
             baseline_url=args.baseline_url,
+            num_teams=args.num_teams,
         )
     )
     print(json.dumps(report, indent=2))
