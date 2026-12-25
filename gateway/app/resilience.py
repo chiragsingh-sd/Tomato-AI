@@ -416,34 +416,61 @@ class CircuitBreakerStore:
 
 
 class ModelConcurrencyLimiter:
-    """In-process per-(provider, model) concurrency cap with bounded queue wait."""
+    """In-process per-(provider, model) concurrency cap with bounded queue wait.
+
+    A limit of 0 means unlimited (used for mock providers by default).
+    """
 
     def __init__(self, max_concurrent: int = 4, queue_wait_seconds: float = 2.0) -> None:
-        self._max_concurrent = max(1, int(max_concurrent))
+        self._max_concurrent = max(0, int(max_concurrent))
         self._queue_wait_seconds = max(0.0, float(queue_wait_seconds))
         self._sems: dict[str, asyncio.Semaphore] = {}
 
-    def _sem(self, bucket: str) -> asyncio.Semaphore:
+    def _sem(self, bucket: str, limit: int) -> asyncio.Semaphore:
         sem = self._sems.get(bucket)
         if sem is None:
-            sem = asyncio.Semaphore(self._max_concurrent)
+            sem = asyncio.Semaphore(limit)
             self._sems[bucket] = sem
         return sem
 
-    async def acquire(self, provider: str, model: str, timeout_seconds: float | None = None) -> bool:
+    async def acquire_timed(
+        self,
+        provider: str,
+        model: str,
+        *,
+        timeout_seconds: float | None = None,
+        max_concurrent: int | None = None,
+    ) -> tuple[bool, int, bool]:
+        """Return (acquired, queue_wait_ms, used_semaphore)."""
+        eff_limit = self._max_concurrent if max_concurrent is None else max(0, int(max_concurrent))
+        if eff_limit == 0:
+            return True, 0, False
         b = bucket_name(provider, model)
         wait_s = self._queue_wait_seconds if timeout_seconds is None else max(0.0, timeout_seconds)
-        sem = self._sem(b)
+        sem = self._sem(b, eff_limit)
+        t0 = time.monotonic()
         if wait_s == 0.0:
             if sem.locked():
-                return False
+                return False, 0, False
             await sem.acquire()
-            return True
+            return True, 0, True
         try:
             await asyncio.wait_for(sem.acquire(), timeout=wait_s)
-            return True
+            return True, max(0, int((time.monotonic() - t0) * 1000)), True
         except asyncio.TimeoutError:
-            return False
+            return False, max(0, int((time.monotonic() - t0) * 1000)), False
+
+    async def acquire(
+        self,
+        provider: str,
+        model: str,
+        timeout_seconds: float | None = None,
+        max_concurrent: int | None = None,
+    ) -> bool:
+        acquired, _wait_ms, _used = await self.acquire_timed(
+            provider, model, timeout_seconds=timeout_seconds, max_concurrent=max_concurrent
+        )
+        return acquired
 
     def release(self, provider: str, model: str) -> None:
         b = bucket_name(provider, model)

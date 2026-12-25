@@ -29,10 +29,12 @@ stateDiagram-v2
 If every non-chaos candidate is `cooldown`, `cb_open`, or `cb_probe_busy`:
 1. Wait up to `COOLDOWN_WAIT_MAX_SECONDS` (default `3.0s`, bounded inside the request deadline) for the earliest cooldown/open expiration and retry the candidate pass once.
 2. If all non-chaos candidates are still unavailable, probe the **least-recently-failed** candidate (`cb:{bucket}:last_failure_ts`) once.
-3. Only if that probe fails (or no non-chaos candidates exist / deadline is exhausted) return `503 providers_unavailable`.
+3. Only if that probe fails (or no non-chaos candidates exist / deadline is exhausted) return **`503 providers_busy`** with a `Retry-After` header. HTTP `429` is reserved strictly for team RPM and budget limits.
+
+Defaults: `PROVIDER_REQUEST_TIMEOUT_SECONDS=8.0`, `TOTAL_REQUEST_DEADLINE_SECONDS=20.0`, `CB_FAILURE_THRESHOLD=2`, `CB_MIN_REQUEST_VOLUME=2`, `RATE_LIMIT_MAX_COOLDOWN_SECONDS=30`. Timeouts (`504`) count toward the per-model breaker so dead models are demoted quickly.
 
 For streaming requests, fallback and wait/probe happen strictly **before the first SSE byte** is yielded to the client.
 
-## Per-Model Concurrency Limiter
+## Per-Provider/Model Concurrency Limiter & Timing Headers
 
-`ModelConcurrencyLimiter` enforces `MODEL_MAX_CONCURRENCY` (default `4`) in-flight requests per `(provider, model)` with a bounded queue wait (`MODEL_QUEUE_WAIT_SECONDS=2.0s`). If the queue wait expires, that candidate is skipped (`concurrency_busy`) so bursts spread across other models.
+`ModelConcurrencyLimiter` enforces `max_concurrency` per provider (optional field in `PROVIDERS_CONFIG`, `0` = unlimited and default unlimited for `mock*` providers; falls back to `MODEL_MAX_CONCURRENCY=4`) with a bounded queue wait (`MODEL_QUEUE_WAIT_SECONDS=2.0s`). `queue_wait_ms` and `overhead_ms` are recorded separately on every trace row (`migrations/019_trace_timing_breakdown.sql`) and returned via `X-Tomato-Queue-Wait-Ms` and `X-Tomato-Overhead-Ms`.

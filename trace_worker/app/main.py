@@ -151,6 +151,8 @@ def parse_trace_event(fields: dict[str, Any]) -> dict[str, Any]:
         "attempts": str(data.get("attempts") or ""),
         "is_stream": bool(data.get("is_stream", False)),
         "latency_ms": max(0, int(data.get("latency_ms") or 0)),
+        "queue_wait_ms": max(0, int(data.get("queue_wait_ms") or 0)),
+        "overhead_ms": max(0, int(data.get("overhead_ms") or 0)),
         "prompt_tokens": max(0, int(data.get("prompt_tokens") or 0)),
         "billable_output_tokens": max(0, int(data.get("billable_output_tokens") or 0)),
         "cost_inr": _parse_cost_inr(data.get("cost_inr")),
@@ -186,6 +188,8 @@ async def insert_trace(db_pool: Any, row: dict[str, Any]) -> None:
                 attempts,
                 is_stream,
                 latency_ms,
+                queue_wait_ms,
+                overhead_ms,
                 prompt_tokens,
                 billable_output_tokens,
                 cost_inr,
@@ -202,7 +206,7 @@ async def insert_trace(db_pool: Any, row: dict[str, Any]) -> None:
             VALUES (
                 $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                 $11, $12, $13, $14, $15, $16, $17, $18, $19, $20,
-                $21, $22, $23, $24, $25, $26::jsonb, $27
+                $21, $22, $23, $24, $25, $26, $27, $28::jsonb, $29
             )
             ON CONFLICT (trace_id) DO NOTHING
             """,
@@ -221,6 +225,8 @@ async def insert_trace(db_pool: Any, row: dict[str, Any]) -> None:
             row["attempts"],
             row["is_stream"],
             row["latency_ms"],
+            row["queue_wait_ms"],
+            row["overhead_ms"],
             row["prompt_tokens"],
             row["billable_output_tokens"],
             row["cost_inr"],

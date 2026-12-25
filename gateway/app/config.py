@@ -12,13 +12,13 @@ class Settings(BaseSettings):
     default_provider: str = "mock-a"
     upstream_timeout_seconds: float = 60.0
     provider_connect_timeout_seconds: float = 5.0
-    provider_request_timeout_seconds: float = 15.0
+    provider_request_timeout_seconds: float = 8.0
     provider_stream_read_timeout_seconds: float = 30.0
-    total_request_deadline_seconds: float = 30.0
+    total_request_deadline_seconds: float = 20.0
     max_retries_per_provider: int = 1
     retry_base_backoff_ms: int = 150
-    cb_failure_threshold: int = 3
-    cb_min_request_volume: int = 5
+    cb_failure_threshold: int = 2
+    cb_min_request_volume: int = 2
     cb_recovery_timeout_seconds: int = 30
     cb_probe_ttl_seconds: int = 15
     cb_half_open_max_probes: int = 1

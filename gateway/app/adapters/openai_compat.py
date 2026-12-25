@@ -254,7 +254,9 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             prepared["messages"] = cleaned_messages
 
         if "reasoning_effort" not in prepared:
-            if self.provider.reasoning_effort_default:
+            if "gemini-3.1-flash-lite" in resolved_model.lower():
+                prepared["reasoning_effort"] = "none"
+            elif self.provider.reasoning_effort_default:
                 prepared["reasoning_effort"] = self.provider.reasoning_effort_default
             elif any(tok in resolved_model.lower() for tok in ("gpt-oss", "gemini-3")):
                 prepared["reasoning_effort"] = "low"

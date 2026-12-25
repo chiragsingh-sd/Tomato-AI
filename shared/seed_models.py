@@ -25,8 +25,7 @@ ModelSeedRow = tuple[str, str, bool, bool, bool, float, float, str | None, bool,
 DEFAULT_MODEL_SEEDS: tuple[ModelSeedRow, ...] = (
     ("groq", "openai/gpt-oss-20b", True, True, True, 0.1700, 0.3600, "low", True, 70, 180),
     ("groq", "openai/gpt-oss-120b", True, True, True, 0.3300, 0.7100, "low", True, 90, 350),
-    ("gemini", "gemini-3.1-flash-lite", True, True, True, 0.2500, 1.5000, "low", True, 75, 260),
-    ("gemini", "gemini-3.8-flash", True, True, True, 0.7500, 3.7500, "low", True, 95, 420),
+    ("gemini", "gemini-3.1-flash-lite", True, True, True, 0.2500, 1.5000, "none", True, 75, 260),
 )
 
 # Offline-only strategy test models seeded ONLY when mock-a / mock-b are configured.

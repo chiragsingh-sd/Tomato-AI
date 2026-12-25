@@ -454,3 +454,203 @@ def test_routing_chaos_csv_retry_after_and_cache_eligibility() -> None:
     assert "extra_content" not in groq_prep["messages"][0]["tool_calls"][0]
     assert groq_prep["reasoning_effort"] == "low"
     asyncio.run(groq_ad.close())
+
+
+# ---------------------------------------------------------------------------
+# Item 5(b) concurrent case: two requests racing the last of the budget
+# ---------------------------------------------------------------------------
+class _AtomicTeamBudget:
+    """Models Postgres atomic UPDATE teams SET reserved_inr = reserved_inr + est WHERE spent+reserved+est <= budget."""
+
+    def __init__(self, budget_inr: Decimal) -> None:
+        self.budget_inr = budget_inr
+        self.spent_inr = Decimal("0")
+        self.reserved_inr = Decimal("0")
+        self._lock = asyncio.Lock()
+
+    async def reserve(self, est_inr: Decimal) -> bool:
+        async with self._lock:
+            if self.spent_inr + self.reserved_inr + est_inr > self.budget_inr:
+                return False
+            self.reserved_inr += est_inr
+            return True
+
+    async def settle(self, est_inr: Decimal, actual_inr: Decimal) -> None:
+        async with self._lock:
+            self.reserved_inr = max(Decimal("0"), self.reserved_inr - est_inr)
+            self.spent_inr += actual_inr
+
+    async def release(self, est_inr: Decimal) -> None:
+        async with self._lock:
+            self.reserved_inr = max(Decimal("0"), self.reserved_inr - est_inr)
+
+
+def test_b_concurrent_budget_race_reserve_and_reconcile() -> None:
+    async def _run() -> None:
+        acct = _AtomicTeamBudget(budget_inr=Decimal("0.050000"))
+        est = Decimal("0.035000")
+        actual = Decimal("0.029000")
+
+        async def attempt_request() -> str:
+            if not await acct.reserve(est):
+                return "budget_exceeded"
+            await asyncio.sleep(0.02)
+            await acct.settle(est, actual)
+            return "ok"
+
+        outcomes = await asyncio.gather(attempt_request(), attempt_request())
+        assert sorted(outcomes) == ["budget_exceeded", "ok"], f"race allowed overspend: {outcomes}"
+        assert acct.reserved_inr == Decimal("0")
+        assert acct.spent_inr == actual
+        assert acct.spent_inr <= acct.budget_inr
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# Item 1: Upstream 429 exhaustion returns 503 providers_busy + Retry-After
+# ---------------------------------------------------------------------------
+def test_upstream_exhaustion_returns_503_providers_busy_with_retry_after() -> None:
+    from types import ModuleType, SimpleNamespace
+    if "asyncpg" not in sys.modules:
+        try:
+            import asyncpg as _apg  # noqa: F401
+        except ImportError:
+            stub = ModuleType("asyncpg")
+            stub.Pool = object  # type: ignore[attr-defined]
+            sys.modules["asyncpg"] = stub
+    import app.main as gw_main
+    from app.adapters.base import UpstreamResult
+    from app.resilience import ModelConcurrencyLimiter
+
+    class _FakeAll429Adapter:
+        async def chat_completion(self, **_kwargs):
+            return UpstreamResult(
+                status_code=429,
+                error_type="rate_limit_error",
+                error_code="rate_limit_exceeded",
+                error_message="upstream 429",
+                retry_after="4",
+            )
+
+    class _NoopPool:
+        def acquire(self):
+            class _Ctx:
+                async def __aenter__(self_inner):
+                    return self_inner
+                async def __aexit__(self_inner, *_args):
+                    return None
+                async def fetchrow(self_inner, *_args, **_kwargs):
+                    return None
+            return _Ctx()
+
+    class _NoopTracer:
+        async def emit_trace(self, **_kwargs):
+            return None
+
+    class _NoopLimiter:
+        async def check_rpm_with_info(self, _kid, _rpm):
+            return True, 0, 119, 60
+
+    async def _run() -> None:
+        prov = ProviderConfig(name="groq", url="https://api.groq.com/openai/v1", default_model="openai/gpt-oss-20b", models=("openai/gpt-oss-20b",))
+        fake_redis = _FakeRedis()
+        gw_main.app.state.providers = [prov]
+        gw_main.app.state.adapters = {"groq": _FakeAll429Adapter()}
+        gw_main.app.state.db_pool = _NoopPool()
+        gw_main.app.state.redis = fake_redis
+        gw_main.app.state.tracer = _NoopTracer()
+        gw_main.app.state.cache = None
+        gw_main.app.state.rate_limiter = _NoopLimiter()
+        gw_main.app.state.cb = CircuitBreakerStore(redis=fake_redis, failure_threshold=2, min_request_volume=2, max_cooldown_seconds=30)  # type: ignore[arg-type]
+        gw_main.app.state.concurrency = ModelConcurrencyLimiter(max_concurrent=4, queue_wait_seconds=1.0)
+        gw_main.app.state.settings = SimpleNamespace(
+            default_provider="groq",
+            allow_mock_headers=False,
+            cache_enabled=False,
+            total_request_deadline_seconds=8.0,
+            provider_request_timeout_seconds=5.0,
+            provider_stream_read_timeout_seconds=5.0,
+            max_retries_per_provider=0,
+            retry_base_backoff_ms=10,
+            cooldown_wait_max_seconds=0.0,
+            model_max_concurrency=4,
+            model_queue_wait_seconds=1.0,
+            chaos_affects_shared_cb=False,
+            fastest_min_samples=3,
+            eval_daily_budget_cap_inr=500.0,
+        )
+        orig_auth = gw_main._authenticate
+
+        async def _fake_auth(_req):
+            return (
+                gw_main.TeamContext(
+                    team_id=1,
+                    key_id=1,
+                    routing_policy=None,
+                    rpm=120,
+                    budget_inr=None,
+                    spent_inr=Decimal("0"),
+                    blocked_topics=[],
+                    output_guardrail_mode="off",
+                    blocked_output_topics=[],
+                    redact_output_secrets=False,
+                    is_eval=False,
+                    token_budget=None,
+                    tokens_used=0,
+                    tokens_reserved=0,
+                ),
+                None,
+            )
+
+        gw_main._authenticate = _fake_auth
+        try:
+            transport = httpx.ASGITransport(app=gw_main.app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                r = await client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": "Bearer tmt_test"},
+                    json={"model": "auto", "messages": [{"role": "user", "content": "hi"}]},
+                )
+            assert r.status_code == 503, r.text
+            assert r.json()["error"]["code"] == "providers_busy"
+            assert int(r.headers.get("retry-after", "0")) >= 1
+            assert "x-tomato-queue-wait-ms" in r.headers
+            assert "x-tomato-overhead-ms" in r.headers
+            assert r.headers.get("x-ratelimit-limit-requests") == "120"
+        finally:
+            gw_main._authenticate = orig_auth
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# Item 4: Per-provider concurrency limiter (unlimited for mock)
+# ---------------------------------------------------------------------------
+def test_per_provider_concurrency_limiter_and_queue_wait_ms() -> None:
+    from app.resilience import ModelConcurrencyLimiter
+
+    async def _run() -> None:
+        lim = ModelConcurrencyLimiter(max_concurrent=1, queue_wait_seconds=1.0)
+        # Mock unlimited (max_concurrent=0) never waits or locks
+        ok1, w1, used1 = await lim.acquire_timed("mock-a", "mock-a-model", max_concurrent=0)
+        ok2, w2, used2 = await lim.acquire_timed("mock-a", "mock-a-model", max_concurrent=0)
+        assert (ok1, w1, used1) == (True, 0, False)
+        assert (ok2, w2, used2) == (True, 0, False)
+
+        # Real limit=1 makes second caller queue and record queue_wait_ms > 0
+        a1, _wa, u1 = await lim.acquire_timed("groq", "m1", max_concurrent=1)
+        assert a1 and u1
+
+        async def _release_soon() -> None:
+            await asyncio.sleep(0.06)
+            lim.release("groq", "m1")
+
+        task = asyncio.create_task(_release_soon())
+        a2, wait_ms, u2 = await lim.acquire_timed("groq", "m1", timeout_seconds=1.0, max_concurrent=1)
+        await task
+        assert a2 and u2
+        assert wait_ms >= 30, f"expected measurable queue_wait_ms, got {wait_ms}"
+        lim.release("groq", "m1")
+
+    asyncio.run(_run())

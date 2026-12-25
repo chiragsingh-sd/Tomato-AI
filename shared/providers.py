@@ -15,6 +15,7 @@ class ProviderConfig:
     strip_tool_call_extra_content: bool = False
     inject_missing_thought_signature: bool = False
     reject_n_not_one: bool = False
+    max_concurrency: int | None = None
     kind: str = "openai_compat"
 
 
@@ -101,6 +102,14 @@ def parse_providers(raw: str) -> list[ProviderConfig]:
             raise ValueError(f"Provider '{name}' field 'reject_n_not_one' must be a boolean.")
         reject_n_not_one = raw_reject_n
 
+        raw_max_conc = item.get("max_concurrency")
+        if raw_max_conc is None:
+            max_concurrency: int | None = None
+        elif isinstance(raw_max_conc, int) and not isinstance(raw_max_conc, bool) and raw_max_conc >= 0:
+            max_concurrency = raw_max_conc
+        else:
+            raise ValueError(f"Provider '{name}' field 'max_concurrency' must be a non-negative integer.")
+
         kind = str(item.get("kind") or "openai_compat").strip()
 
         providers.append(
@@ -116,6 +125,7 @@ def parse_providers(raw: str) -> list[ProviderConfig]:
                 strip_tool_call_extra_content=strip_tool_call_extra_content,
                 inject_missing_thought_signature=inject_missing_thought_signature,
                 reject_n_not_one=reject_n_not_one,
+                max_concurrency=max_concurrency,
                 kind=kind,
             )
         )

@@ -1322,8 +1322,7 @@ async def chat_completions(request: Request):
             total_w = int(ab_row["weight_a"]) + int(ab_row["weight_b"])
             sticky_key = (
                 (request.headers.get("x-tomato-user-id") or "").strip()
-                or team.key_prefix
-                or f"team:{team_id}"
+                or f"key:{team.key_id}"
             )
             bucket = (
                 int(
@@ -1519,11 +1518,27 @@ async def chat_completions(request: Request):
         last_provider_name = first_provider_name
         last_was_timeout = False
         attempt_num = 0
+        queue_wait_ms = 0
+        upstream_ms = 0
         concurrency: ModelConcurrencyLimiter = request.app.state.concurrency
         non_chaos_candidates = [c for c in candidates if c.provider.name not in chaos_fail_providers]
         cand_schedule: list[tuple[Candidate, bool]] = [(c, False) for c in candidates]
         did_cooldown_wait = False
         did_lrf_probe = False
+
+        def _provider_concurrency_limit(prov) -> int:
+            if prov.max_concurrency is not None:
+                return int(prov.max_concurrency)
+            if prov.name.lower().startswith("mock") or prov.kind.lower() == "mock":
+                return 0  # unlimited for mock providers
+            return settings.model_max_concurrency
+
+        def _timing_headers(total_ms_val: int) -> dict[str, str]:
+            oh = max(0, total_ms_val - upstream_ms - queue_wait_ms)
+            return {
+                "X-Tomato-Queue-Wait-Ms": str(queue_wait_ms),
+                "X-Tomato-Overhead-Ms": str(oh),
+            }
 
         idx_sched = 0
         while idx_sched < len(cand_schedule):
@@ -1587,7 +1602,9 @@ async def chat_completions(request: Request):
                             [(c.provider.name, c.model) for c in non_chaos_candidates]
                         )
                         if earliest is not None and 0.0 < earliest <= rem_wait:
+                            wt0 = time.monotonic()
                             await asyncio.sleep(earliest + 0.05)
+                            queue_wait_ms += max(0, int((time.monotonic() - wt0) * 1000))
                             cand_schedule.extend((c, False) for c in non_chaos_candidates)
                             continue
                     if not did_lrf_probe and (deadline - time.monotonic()) > 0.5:
@@ -1604,7 +1621,13 @@ async def chat_completions(request: Request):
                 continue
 
             conc_wait = min(settings.model_queue_wait_seconds, max(0.0, deadline - time.monotonic() - 0.2))
-            got_slot = await concurrency.acquire(provider.name, resolved_model, timeout_seconds=conc_wait)
+            got_slot, waited_ms, used_sem = await concurrency.acquire_timed(
+                provider.name,
+                resolved_model,
+                timeout_seconds=conc_wait,
+                max_concurrent=_provider_concurrency_limit(provider),
+            )
+            queue_wait_ms += waited_ms
             if not got_slot:
                 attempts.append(f"{provider.name}:concurrency_busy")
                 fallback_used = True
@@ -1616,7 +1639,7 @@ async def chat_completions(request: Request):
                     attempt_num,
                     "skip",
                     "concurrency_busy",
-                    0,
+                    waited_ms,
                     decision,
                 )
                 continue
@@ -1625,7 +1648,7 @@ async def chat_completions(request: Request):
             is_probe = decision == "probe"
             last_provider_name = provider.name
             max_retries = 0 if is_probe else max(0, settings.max_retries_per_provider)
-            conc_held = True
+            conc_held = used_sem
 
             def _release_conc_once() -> None:
                 nonlocal conc_held
@@ -1653,6 +1676,7 @@ async def chat_completions(request: Request):
                         request_timeout_seconds=attempt_timeout,
                     )
                     latency_ms = int((time.monotonic() - t0) * 1000)
+                    upstream_ms += latency_ms
                     status_kind = classify_status(result.status_code)
 
                     if status_kind == "ok":
@@ -1684,19 +1708,26 @@ async def chat_completions(request: Request):
                             )
                             reservation_closed = True
                             # If content is empty with finish_reason="length" due to reasoning starvation,
-                            # retry ONCE on another candidate model/provider (preferring a different provider).
+                            # retry ONCE: prefer ANOTHER MODEL OF THE SAME PROVIDER first, then another
+                            # provider (also honoring chaos exclusions), and last resort reasoning_effort="none".
                             if _is_empty_reasoning_length(response_body) and not active_json_schema:
                                 alt_cands = [
                                     c for c in non_chaos_candidates
                                     if (c.provider.name, c.model) != (provider.name, resolved_model)
                                 ]
-                                alt_cands.sort(key=lambda c: 0 if c.provider.name != provider.name else 1)
-                                if alt_cands and (deadline - time.monotonic()) > 1.0:
-                                    alt = alt_cands[0]
+                                alt_cands.sort(key=lambda c: 0 if c.provider.name == provider.name else 1)
+                                retry_plan: tuple[Candidate, dict[str, Any]] | None = None
+                                if alt_cands:
+                                    retry_plan = (alt_cands[0], payload)
+                                elif "gemini" in provider.name.lower():
+                                    retry_plan = (candidate, {**payload, "reasoning_effort": "none"})
+                                if retry_plan is not None and (deadline - time.monotonic()) > 1.0:
+                                    alt, alt_payload = retry_plan
                                     alt_adapter = request.app.state.adapters.get(alt.provider.name)
                                     if alt_adapter is not None:
+                                        rt0 = time.monotonic()
                                         alt_res = await alt_adapter.chat_completion(
-                                            payload=payload,
+                                            payload=alt_payload,
                                             resolved_model=alt.model,
                                             passthrough_headers=passthrough_headers,
                                             request_timeout_seconds=min(
@@ -1704,6 +1735,7 @@ async def chat_completions(request: Request):
                                                 max(0.5, deadline - time.monotonic()),
                                             ),
                                         )
+                                        upstream_ms += int((time.monotonic() - rt0) * 1000)
                                         attempts.append(f"{alt.provider.name}:reasoning_retry:{alt_res.status_code}")
                                         if (
                                             classify_status(alt_res.status_code) == "ok"
@@ -1995,6 +2027,8 @@ async def chat_completions(request: Request):
                             latency_ms,
                             cb_state,
                         )
+                        total_ms = int((time.monotonic() - req_start) * 1000)
+                        overhead_ms = max(0, total_ms - upstream_ms - queue_wait_ms)
                         await _release_once()
                         await tracer.emit_trace(
                             trace_id=trace_id,
@@ -2011,7 +2045,9 @@ async def chat_completions(request: Request):
                             fallback_used=used_fallback,
                             attempts=",".join(attempts),
                             is_stream=False,
-                            latency_ms=int((time.monotonic() - req_start) * 1000),
+                            latency_ms=total_ms,
+                            queue_wait_ms=queue_wait_ms,
+                            overhead_ms=overhead_ms,
                             prompt_tokens=prompt_tokens,
                             billable_output_tokens=billable_output_tokens,
                             cost_inr=cost_inr,
@@ -2082,6 +2118,7 @@ async def chat_completions(request: Request):
                                 ab_experiment_name=ab_experiment_name,
                                 ab_variant=ab_variant,
                             ),
+                            **_timing_headers(total_ms),
                             **final_headers,
                         }
                         if schema_repaired:
@@ -2377,6 +2414,7 @@ async def chat_completions(request: Request):
 
                 # Valid first chunk received — commit to this provider!
                 latency_ms = int((time.monotonic() - t0) * 1000)
+                upstream_ms += latency_ms
                 cb_state = await cb.record_success(provider.name, is_probe=is_probe, model=resolved_model)
                 await request.app.state.latency_tracker.record(provider.name, resolved_model, latency_ms)
                 attempts.append(f"{provider.name}:200")
@@ -2498,6 +2536,8 @@ async def chat_completions(request: Request):
                         if stream_state["preview_parts"]
                         else None
                     )
+                    total_ms_s = int((time.monotonic() - req_start) * 1000)
+                    overhead_ms_s = max(0, total_ms_s - upstream_ms - queue_wait_ms)
                     await tracer.emit_trace(
                         trace_id=trace_id,
                         team_id=team_id,
@@ -2513,7 +2553,9 @@ async def chat_completions(request: Request):
                         fallback_used=used_fb,
                         attempts=attempts_str,
                         is_stream=True,
-                        latency_ms=int((time.monotonic() - req_start) * 1000),
+                        latency_ms=total_ms_s,
+                        queue_wait_ms=queue_wait_ms,
+                        overhead_ms=overhead_ms_s,
                         prompt_tokens=p_tok,
                         billable_output_tokens=o_tok,
                         cost_inr=c_inr,
@@ -2600,6 +2642,7 @@ async def chat_completions(request: Request):
                         ab_experiment_name=ab_experiment_name,
                         ab_variant=ab_variant,
                     ),
+                    **_timing_headers(int((time.monotonic() - req_start) * 1000)),
                     "Cache-Control": "no-cache",
                     "X-Accel-Buffering": "no",
                 }
@@ -2614,22 +2657,24 @@ async def chat_completions(request: Request):
                 _release_conc_once()
 
         # All candidates failed or were skipped.
+        # Upstream exhaustion NEVER returns 429 — 429 is reserved strictly for team RPM/budget limits.
         await _release_once()
-        if skipped_only:
+        retry_after_s = 2
+        if non_chaos_candidates:
+            ew = await cb.get_earliest_wait_seconds([(c.provider.name, c.model) for c in non_chaos_candidates])
+            if ew is not None and ew > 0:
+                retry_after_s = max(1, min(30, int(ew) + 1))
+
+        if skipped_only or (attempted_statuses and all(s == 429 for s in attempted_statuses)):
             final_status = 503
             final_type = "server_error"
-            final_code = "providers_unavailable"
-            final_msg = "All upstream providers are currently unavailable (circuit open or cooling down)."
+            final_code = "providers_busy"
+            final_msg = "All upstream providers are currently busy or cooling down."
         elif last_was_timeout:
             final_status = 504
             final_type = "server_error"
             final_code = "upstream_timeout"
             final_msg = "All upstream providers timed out before the request deadline."
-        elif attempted_statuses and all(s == 429 for s in attempted_statuses):
-            final_status = 429
-            final_type = "rate_limit_error"
-            final_code = "rate_limit_exceeded"
-            final_msg = "All upstream providers are rate limited."
         else:
             final_status = 502
             final_type = "server_error"
@@ -2637,14 +2682,13 @@ async def chat_completions(request: Request):
             final_msg = "All upstream providers failed to complete the request."
 
         final_outcome = (
-            "providers_unavailable"
-            if skipped_only
+            "providers_busy"
+            if final_code == "providers_busy"
             else "timeout"
             if last_was_timeout
-            else "rate_limited"
-            if attempted_statuses and all(s == 429 for s in attempted_statuses)
             else "upstream_error"
         )
+        total_fail_ms = int((time.monotonic() - req_start) * 1000)
         await tracer.emit_trace(
             trace_id=trace_id,
             team_id=team_id,
@@ -2659,18 +2703,25 @@ async def chat_completions(request: Request):
             fallback_used=fallback_used and len(candidates) > 1,
             attempts=",".join(attempts),
             is_stream=is_stream,
-            latency_ms=int((time.monotonic() - req_start) * 1000),
+            latency_ms=total_fail_ms,
+            queue_wait_ms=queue_wait_ms,
+            overhead_ms=max(0, total_fail_ms - upstream_ms - queue_wait_ms),
             error_code=final_code,
             raw_prompt=raw_prompt_text,
             extra_redacted_counts=input_redacted_counts or None,
         )
 
-        resp_headers = _tomato_headers(
-            trace_id,
-            last_provider_name,
-            fallback=fallback_used and len(candidates) > 1,
-            attempts=attempts,
-        )
+        resp_headers = {
+            **_tomato_headers(
+                trace_id,
+                last_provider_name,
+                fallback=fallback_used and len(candidates) > 1,
+                attempts=attempts,
+            ),
+            **_timing_headers(total_fail_ms),
+        }
+        if final_status == 503:
+            resp_headers["Retry-After"] = str(retry_after_s)
         return _with_headers(
             openai_error(
                 status_code=final_status,
