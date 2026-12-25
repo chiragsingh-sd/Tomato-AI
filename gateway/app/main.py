@@ -891,10 +891,16 @@ def _log_attempt(
 async def health(request: Request) -> dict[str, str]:
     async with request.app.state.db_pool.acquire() as conn:
         await conn.fetchval("SELECT 1")
+    raw_commit = (os.getenv("GIT_COMMIT") or "").strip()
+    commit = (
+        raw_commit
+        if raw_commit and raw_commit != "unknown"
+        else ((os.getenv("RENDER_GIT_COMMIT") or "").strip() or "unknown")
+    )
     return {
         "status": "ok",
         "service": "gateway",
-        "commit": os.getenv("GIT_COMMIT") or os.getenv("RENDER_GIT_COMMIT") or "unknown",
+        "commit": commit,
     }
 
 
