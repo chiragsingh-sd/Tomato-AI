@@ -1,8 +1,9 @@
 {
     admin off
+    auto_https off
 }
 
-:{$PORT:8080} {
+:{$PORT:10000} {
     handle /v1/* {
         reverse_proxy 127.0.0.1:8000 {
             flush_interval -1

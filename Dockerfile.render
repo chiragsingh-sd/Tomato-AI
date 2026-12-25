@@ -1,4 +1,9 @@
 FROM caddy:2.8.4-alpine AS caddy-bin
+RUN apk add --no-cache libcap \
+    && CADDY_BIN="$(command -v caddy)" \
+    && setcap -r "$CADDY_BIN" \
+    && test -z "$(getcap "$CADDY_BIN")" \
+    && apk del libcap
 
 FROM python:3.12-slim
 
@@ -34,6 +39,6 @@ ENV PYTHONUNBUFFERED=1 \
     EMBEDDING_PROVIDER=gemini \
     DB_POOL_MIN_SIZE=1 \
     DB_POOL_MAX_SIZE=4 \
-    PORT=8080
+    PORT=10000
 
 CMD ["python", "/app/render_supervisor.py"]
