@@ -60,6 +60,18 @@ def _wait_for_http(name: str, url: str, proc: subprocess.Popen[bytes], timeout_s
     return False
 
 
+DEFAULT_GATEWAY_INTERNAL_URL = "http://127.0.0.1:8000"
+
+
+def build_child_env(base_env: dict[str, str], cwd: str, service_name: str) -> dict[str, str]:
+    """Build per-child env, defaulting control-plane's GATEWAY_INTERNAL_URL to loopback."""
+    env = base_env.copy()
+    env["PYTHONPATH"] = f"{cwd}:/app"
+    if service_name == "control-plane":
+        env.setdefault("GATEWAY_INTERNAL_URL", DEFAULT_GATEWAY_INTERNAL_URL)
+    return env
+
+
 def main() -> int:
     global _SHUTDOWN
     signal.signal(signal.SIGTERM, _handle_signal)
@@ -70,8 +82,7 @@ def main() -> int:
     procs: list[tuple[str, subprocess.Popen[bytes]]] = []
 
     def _spawn(name: str, cmd: list[str], cwd: str) -> subprocess.Popen[bytes]:
-        env = base_env.copy()
-        env["PYTHONPATH"] = f"{cwd}:/app"
+        env = build_child_env(base_env, cwd, name)
         logger.info("starting child=%s", name)
         proc = subprocess.Popen(cmd, cwd=cwd, env=env)
         procs.append((name, proc))

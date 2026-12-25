@@ -16,7 +16,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
 import math
 import os
@@ -98,11 +98,68 @@ def _get_dotted(obj: Any, path: str) -> Any:
 
 
 def percentile_nearest_rank(values: list[int], pct: float) -> int | None:
+    """Return the nearest-rank percentile for `pct` in the inclusive range [0, 100].
+
+    Returns `None` for an empty list, and the single element when `len(values) == 1`.
+    Raises `ValueError` if `pct` is a bool, non-finite, or outside `[0, 100]`.
+    """
+    if isinstance(pct, bool) or not isinstance(pct, (int, float)) or not math.isfinite(pct) or pct < 0 or pct > 100:
+        raise ValueError("pct must be a finite number between 0 and 100.")
     if not values:
         return None
     sorted_vals = sorted(values)
+    if pct == 0:
+        return int(sorted_vals[0])
     rank = max(1, min(len(sorted_vals), math.ceil((pct / 100.0) * len(sorted_vals))))
     return int(sorted_vals[rank - 1])
+
+
+_SIX_DP = Decimal("0.000001")
+
+
+def compute_cost_per_1k_requests(total_cost_inr: Decimal | str, non_error_count: int) -> str | None:
+    """Compute `(total_cost_inr / Decimal(non_error_count)) * Decimal(1000)` quantized to 6 decimal places.
+
+    Returns `None` when `non_error_count <= 0` to avoid ZeroDivisionError or misleading zero cost.
+    """
+    if non_error_count <= 0:
+        return None
+    cost = _to_decimal(total_cost_inr)
+    val = (cost / Decimal(non_error_count)) * Decimal(1000)
+    return str(val.quantize(_SIX_DP, rounding=ROUND_HALF_UP))
+
+
+def classify_eval_run_outcome(cells: list[dict[str, Any]]) -> tuple[str, str | None]:
+    """Classify an eval run against eval_runs.status CHECK ('queued','running','completed','failed').
+
+    - All cases errored (total_cases > 0 and total_errors == total_cases) -> ('failed', concise summary)
+    - Partial errors (0 < total_errors < total_cases) -> ('completed', concise partial error summary)
+    - Clean run -> ('completed', None)
+    """
+    total_cases = sum(max(0, int(c.get("total", 0))) for c in cells)
+    total_errors = 0
+    error_counts: dict[str, int] = {}
+    for cell in cells:
+        for case in cell.get("cases") or []:
+            if case.get("status") == "error":
+                total_errors += 1
+                fails = case.get("failures") or []
+                label = _safe_text(fails[0])[:64] if fails else "unknown_error"
+                error_counts[label] = error_counts.get(label, 0) + 1
+        if not cell.get("cases"):
+            cell_errs = max(0, int(cell.get("errors", 0)))
+            if cell_errs:
+                total_errors += cell_errs
+                error_counts["unknown_error"] = error_counts.get("unknown_error", 0) + cell_errs
+    if total_errors == 0:
+        return "completed", None
+    breakdown = ", ".join(
+        f"{label}: {count}"
+        for label, count in sorted(error_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    )
+    if total_cases > 0 and total_errors >= total_cases:
+        return "failed", f"All {total_cases} cases errored ({breakdown})"
+    return "completed", f"{total_errors} of {total_cases} cases errored ({breakdown})"
 
 
 def strip_mock_headers(headers: dict[str, str] | None) -> dict[str, str]:
@@ -934,6 +991,12 @@ def load_matrix_dataset(dataset_path: Path, *, max_cases: int = 50) -> list[dict
 def evaluate_matrix_expectation(content: str | None, expect: dict[str, Any]) -> tuple[bool, list[str]]:
     text = content or ""
     failures: list[str] = []
+    if expect.get("non_empty") is True and not text.strip():
+        failures.append("output is empty")
+    if "max_chars" in expect:
+        limit = expect["max_chars"]
+        if isinstance(limit, int) and not isinstance(limit, bool) and len(text) > limit:
+            failures.append(f"output length {len(text)} exceeds max_chars={limit}")
     if "equals" in expect and text.strip() != str(expect["equals"]).strip():
         failures.append("equals mismatch")
     if "contains" in expect:
@@ -941,6 +1004,12 @@ def evaluate_matrix_expectation(content: str | None, expect: dict[str, Any]) -> 
         for needle in needles:
             if str(needle) not in text:
                 failures.append(f"missing substring: {_safe_text(needle)[:40]}")
+    if "contains_ci" in expect:
+        needles = expect["contains_ci"] if isinstance(expect["contains_ci"], list) else [expect["contains_ci"]]
+        lowered = text.lower()
+        for needle in needles:
+            if str(needle).lower() not in lowered:
+                failures.append(f"missing substring (ci): {_safe_text(needle)[:40]}")
     if "json_equals" in expect or "json_contains" in expect:
         try:
             parsed = json.loads(text)
@@ -997,10 +1066,22 @@ def summarize_matrix_cells(
             "accuracy": float(cell["accuracy"]),
             "p95_ms": cell["p95_ms"],
             "total_cost_inr": str(cell["total_cost_inr"]),
+            "cost_per_1k_requests": cell.get("cost_per_1k_requests"),
         }
+
+    total_cases = sum(max(0, int(c.get("total", 0))) for c in cells)
+    total_errors = sum(max(0, int(c.get("errors", 0))) for c in cells)
+    total_non_error = sum(max(0, int(c.get("passed", 0))) + max(0, int(c.get("failed", 0))) for c in cells)
+    run_total_cost = sum((_to_decimal(c.get("total_cost_inr", "0")) for c in cells), Decimal("0"))
+    run_total_cost_q = run_total_cost.quantize(_SIX_DP, rounding=ROUND_HALF_UP)
 
     return {
         "cell_count": len(cells),
+        "total_cases": total_cases,
+        "total_errors": total_errors,
+        "total_non_error": total_non_error,
+        "total_cost_inr": str(run_total_cost_q),
+        "cost_per_1k_requests": compute_cost_per_1k_requests(run_total_cost_q, total_non_error),
         "deltas_v2_minus_v1": deltas_v2_minus_v1,
         "best_accuracy": _brief(best_acc),
         "lowest_cost": _brief(lowest_cost),
@@ -1040,7 +1121,7 @@ async def run_matrix_eval_async(
                 errors = 0
                 case_rows: list[dict[str, Any]] = []
                 for case in cases:
-                    body = {
+                    body: dict[str, Any] = {
                         "model": model,
                         "messages": case["messages"],
                         "tomato_prompt": {
@@ -1049,6 +1130,9 @@ async def run_matrix_eval_async(
                             "variables": case.get("variables") if isinstance(case.get("variables"), dict) else {},
                         },
                     }
+                    raw_max_tokens = case.get("max_tokens")
+                    if isinstance(raw_max_tokens, int) and not isinstance(raw_max_tokens, bool) and raw_max_tokens > 0:
+                        body["max_tokens"] = raw_max_tokens
                     t0 = time.monotonic()
                     trace_id: str | None = None
                     case_cost = Decimal("0")
@@ -1135,7 +1219,9 @@ async def run_matrix_eval_async(
                             }
                         )
                 total = len(cases)
+                non_error_count = passed + failed
                 accuracy = round(passed / total, 6) if total > 0 else 0.0
+                total_cost_q = total_cost.quantize(_SIX_DP, rounding=ROUND_HALF_UP)
                 cells.append(
                     {
                         "prompt_version": int(pv),
@@ -1146,9 +1232,10 @@ async def run_matrix_eval_async(
                         "errors": errors,
                         "pass_rate": accuracy,
                         "accuracy": accuracy,
-                        "p50_ms": percentile_nearest_rank(latencies, 0.50),
-                        "p95_ms": percentile_nearest_rank(latencies, 0.95),
-                        "total_cost_inr": str(total_cost),
+                        "p50_ms": percentile_nearest_rank(latencies, 50),
+                        "p95_ms": percentile_nearest_rank(latencies, 95),
+                        "total_cost_inr": str(total_cost_q),
+                        "cost_per_1k_requests": compute_cost_per_1k_requests(total_cost_q, non_error_count),
                         "total_tokens": total_tokens,
                         "cases": case_rows,
                     }

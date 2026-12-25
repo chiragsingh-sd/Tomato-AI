@@ -1105,7 +1105,7 @@ async def _execute_eval_matrix_job(
     prompt_versions: list[int],
     models: list[str],
 ) -> None:
-    from evals.runner import run_matrix_eval_async
+    from evals.runner import classify_eval_run_outcome, run_matrix_eval_async
 
     settings = app.state.settings
     db_pool = app.state.db_pool
@@ -1165,22 +1165,25 @@ async def _execute_eval_matrix_job(
             max_cells=16,
             max_cases=50,
         )
+        run_status, run_error = classify_eval_run_outcome(matrix["cells"])
         async with db_pool.acquire() as conn:
             await conn.execute(
                 """
                 UPDATE eval_runs
-                SET status = 'completed',
-                    summary = $2::jsonb,
-                    results = $3::jsonb,
+                SET status = $2,
+                    summary = $3::jsonb,
+                    results = $4::jsonb,
                     completed_at = NOW(),
-                    error = NULL
+                    error = $5
                 WHERE id = $1
                 """,
                 run_id,
+                run_status,
                 json.dumps(matrix["summary"]),
                 json.dumps(matrix["cells"]),
+                run_error,
             )
-        logger.info("eval_run.completed run_id=%s cells=%s", run_id, len(matrix["cells"]))
+        logger.info("eval_run.finished run_id=%s status=%s cells=%s", run_id, run_status, len(matrix["cells"]))
     except Exception as exc:
         safe_err = f"{type(exc).__name__}: {str(exc)[:200]}"
         logger.warning("eval_run.failed run_id=%s err=%s", run_id, type(exc).__name__)
@@ -1226,8 +1229,11 @@ async def _create_eval_run_impl(request: Request) -> JSONResponse:
         return JSONResponse(status_code=422, content={"detail": "Matrix cells must be between 1 and 16."})
     dataset_name = payload.dataset_name.strip()
     if not _SAFE_DATASET_RE.match(dataset_name):
-        return JSONResponse(status_code=422, content={"detail": "Invalid dataset_name."})
-    dataset_path = Path(request.app.state.settings.evals_datasets_dir) / dataset_name
+        return JSONResponse(status_code=400, content={"detail": "Invalid dataset_name."})
+    datasets_root = Path(request.app.state.settings.evals_datasets_dir).resolve()
+    dataset_path = (datasets_root / dataset_name).resolve()
+    if dataset_path.parent != datasets_root:
+        return JSONResponse(status_code=400, content={"detail": "Invalid dataset_name."})
     if not dataset_path.is_file():
         return JSONResponse(status_code=404, content={"detail": "Dataset not found."})
 
@@ -1294,6 +1300,60 @@ async def _get_eval_run_impl(request: Request, run_id: str) -> JSONResponse:
     if row is None:
         return JSONResponse(status_code=404, content={"detail": "Eval run not found."})
     return JSONResponse(content=_format_eval_run_row(row, include_results=True))
+
+
+def _inspect_eval_dataset(path: Path) -> dict:
+    case_count = 0
+    mock_only = False
+    kind = "unknown"
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        case_count += 1
+        if "[mock_" in line:
+            mock_only = True
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            if obj.get("mock_only") is True:
+                mock_only = True
+            if kind == "unknown":
+                if "case_id" in obj and "messages" in obj:
+                    kind = "matrix"
+                elif "id" in obj and "steps" in obj:
+                    kind = "suite"
+    return {
+        "name": path.name,
+        "case_count": case_count,
+        "kind": kind,
+        "mock_only": mock_only,
+    }
+
+
+def _list_eval_datasets_impl(request: Request) -> JSONResponse:
+    datasets_root = Path(request.app.state.settings.evals_datasets_dir).resolve()
+    items: list[dict] = []
+    if datasets_root.is_dir():
+        for entry in sorted(datasets_root.iterdir(), key=lambda p: p.name):
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            if not _SAFE_DATASET_RE.match(entry.name):
+                continue
+            if entry.resolve().parent != datasets_root:
+                continue
+            items.append(_inspect_eval_dataset(entry))
+    return JSONResponse(content={"datasets": items})
+
+
+@app.get("/api/admin/evals/datasets")
+async def admin_list_eval_datasets(request: Request):
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+    return _list_eval_datasets_impl(request)
 
 
 @app.post("/api/admin/evals/runs", status_code=202)
