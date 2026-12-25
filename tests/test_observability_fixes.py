@@ -59,6 +59,7 @@ class _FakeRedis:
 def _sample_trace_row(**overrides):
     base = {
         "trace_id": "trace-abc-123",
+        "session_id": "sess-xyz-789",
         "team_id": 7,
         "status_code": 200,
         "outcome": "ok",

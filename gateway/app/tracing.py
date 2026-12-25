@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 import json
 import logging
+import re
 from typing import Any
 
 from redis.asyncio import Redis
@@ -13,6 +14,18 @@ from redis.asyncio import Redis
 from shared.redaction import build_preview, merge_redaction_counts
 
 logger = logging.getLogger("gateway.tracing")
+
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+
+
+def sanitize_session_id(raw: str | None) -> str | None:
+    """Validate X-Tomato-Session-Id ([A-Za-z0-9._:-]{1,128}); ignore malformed values."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned or not _SESSION_ID_RE.match(cleaned):
+        return None
+    return cleaned
 
 
 class TraceEmitter:
@@ -39,6 +52,7 @@ class TraceEmitter:
         self,
         *,
         trace_id: str,
+        session_id: str | None = None,
         team_id: int | None,
         status_code: int,
         outcome: str,
@@ -89,6 +103,7 @@ class TraceEmitter:
 
             event: dict[str, Any] = {
                 "trace_id": trace_id,
+                "session_id": sanitize_session_id(session_id),
                 "team_id": team_id,
                 "status_code": int(status_code),
                 "outcome": outcome,

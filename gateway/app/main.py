@@ -76,7 +76,7 @@ from app.routing import (
     parse_chaos_fail_providers,
     rank_strategy_candidates,
 )
-from app.tracing import TraceEmitter
+from app.tracing import TraceEmitter, sanitize_session_id
 from shared.keys import hash_api_key
 from shared.pricing import calculate_cost_usd, extract_billable_tokens
 from shared.redaction import (
@@ -935,6 +935,7 @@ async def list_models(request: Request):
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request):
     trace_id = str(uuid.uuid4())
+    session_id = sanitize_session_id(request.headers.get("x-tomato-session-id"))
     req_start = time.monotonic()
     settings = request.app.state.settings
     cb: CircuitBreakerStore = request.app.state.cb
@@ -1092,6 +1093,7 @@ async def chat_completions(request: Request):
         logger.info("chat.rejected trace_id=%s team_id=%s outcome=rpm_limit", trace_id, team_id)
         await tracer.emit_trace(
             trace_id=trace_id,
+            session_id=session_id,
             team_id=team_id,
             status_code=429,
             outcome="rpm_limited",
@@ -1121,6 +1123,7 @@ async def chat_completions(request: Request):
         logger.info("chat.rejected trace_id=%s team_id=%s outcome=blocked_topic", trace_id, team_id)
         await tracer.emit_trace(
             trace_id=trace_id,
+            session_id=session_id,
             team_id=team_id,
             status_code=400,
             outcome="blocked_topic",
@@ -1157,6 +1160,7 @@ async def chat_completions(request: Request):
             logger.info("chat.rejected trace_id=%s team_id=%s outcome=eval_daily_cap_exceeded", trace_id, team_id)
             await tracer.emit_trace(
                 trace_id=trace_id,
+                session_id=session_id,
                 team_id=team_id,
                 status_code=429,
                 outcome="eval_daily_cap_exceeded",
@@ -1187,6 +1191,7 @@ async def chat_completions(request: Request):
         logger.info("chat.rejected trace_id=%s team_id=%s outcome=token_budget_exceeded", trace_id, team_id)
         await tracer.emit_trace(
             trace_id=trace_id,
+            session_id=session_id,
             team_id=team_id,
             status_code=429,
             outcome="token_budget_exceeded",
@@ -1258,6 +1263,7 @@ async def chat_completions(request: Request):
             if not policy_candidates:
                 await tracer.emit_trace(
                     trace_id=trace_id,
+                    session_id=session_id,
                     team_id=team_id,
                     status_code=400,
                     outcome="no_capable_model",
@@ -1415,6 +1421,7 @@ async def chat_completions(request: Request):
             logger.info("chat.rejected trace_id=%s team_id=%s outcome=%s", trace_id, team_id, err_code)
             await tracer.emit_trace(
                 trace_id=trace_id,
+                session_id=session_id,
                 team_id=team_id,
                 status_code=429,
                 outcome=err_code,
@@ -1469,6 +1476,7 @@ async def chat_completions(request: Request):
                 )
                 await tracer.emit_trace(
                     trace_id=trace_id,
+                    session_id=session_id,
                     team_id=team_id,
                     status_code=200,
                     outcome="cache_hit_semantic" if hit.status == "HIT_SEMANTIC" else "cache_hit",
@@ -1828,6 +1836,7 @@ async def chat_completions(request: Request):
                                         )
                                         await tracer.emit_trace(
                                             trace_id=trace_id,
+                                            session_id=session_id,
                                             team_id=team_id,
                                             status_code=422,
                                             outcome="schema_validation_failed",
@@ -1896,6 +1905,7 @@ async def chat_completions(request: Request):
                                     )
                                     await tracer.emit_trace(
                                         trace_id=trace_id,
+                                        session_id=session_id,
                                         team_id=team_id,
                                         status_code=503,
                                         outcome="moderation_error",
@@ -1950,6 +1960,7 @@ async def chat_completions(request: Request):
                                     )
                                     await tracer.emit_trace(
                                         trace_id=trace_id,
+                                        session_id=session_id,
                                         team_id=team_id,
                                         status_code=422,
                                         outcome="output_blocked",
@@ -2032,6 +2043,7 @@ async def chat_completions(request: Request):
                         await _release_once()
                         await tracer.emit_trace(
                             trace_id=trace_id,
+                            session_id=session_id,
                             team_id=team_id,
                             status_code=result.status_code,
                             outcome="ok",
@@ -2157,6 +2169,7 @@ async def chat_completions(request: Request):
                         )
                         await tracer.emit_trace(
                             trace_id=trace_id,
+                            session_id=session_id,
                             team_id=team_id,
                             status_code=result.status_code,
                             outcome="client_error",
@@ -2273,6 +2286,7 @@ async def chat_completions(request: Request):
                         )
                         await tracer.emit_trace(
                             trace_id=trace_id,
+                            session_id=session_id,
                             team_id=team_id,
                             status_code=status_code,
                             outcome="client_error",
@@ -2540,6 +2554,7 @@ async def chat_completions(request: Request):
                     overhead_ms_s = max(0, total_ms_s - upstream_ms - queue_wait_ms)
                     await tracer.emit_trace(
                         trace_id=trace_id,
+                        session_id=session_id,
                         team_id=team_id,
                         status_code=200,
                         outcome=stream_state["outcome"],
@@ -2691,6 +2706,7 @@ async def chat_completions(request: Request):
         total_fail_ms = int((time.monotonic() - req_start) * 1000)
         await tracer.emit_trace(
             trace_id=trace_id,
+            session_id=session_id,
             team_id=team_id,
             status_code=final_status,
             outcome=final_outcome,

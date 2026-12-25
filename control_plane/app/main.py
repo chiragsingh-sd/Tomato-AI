@@ -2330,6 +2330,7 @@ def _format_admin_trace_row(row) -> dict:
         rc = json.loads(rc)
     return {
         "trace_id": row["trace_id"],
+        "session_id": row["session_id"],
         "team_id": int(row["team_id"]) if row["team_id"] is not None else None,
         "status_code": int(row["status_code"]),
         "outcome": row["outcome"],
@@ -2360,7 +2361,7 @@ def _format_admin_trace_row(row) -> dict:
 
 
 _ADMIN_TRACE_COLUMNS = """
-    trace_id, team_id, status_code, outcome, requested_model, policy_name,
+    trace_id, session_id, team_id, status_code, outcome, requested_model, policy_name,
     prompt_name, prompt_version, provider, model_id, cache_status,
     fallback_used, attempts, schema_repair_attempted, schema_repaired,
     is_stream, latency_ms, queue_wait_ms, overhead_ms, prompt_tokens,
@@ -2375,6 +2376,7 @@ async def admin_list_traces(
     limit: int = 50,
     offset: int = 0,
     team_id: int | None = None,
+    session_id: str | None = None,
     provider: str | None = None,
     model_id: str | None = None,
     outcome: str | None = None,
@@ -2398,6 +2400,9 @@ async def admin_list_traces(
     if team_id is not None:
         params.append(int(team_id))
         clauses.append(f"team_id = ${len(params)}")
+    if session_id is not None and session_id.strip():
+        params.append(session_id.strip())
+        clauses.append(f"session_id = ${len(params)}")
     if provider is not None and provider.strip():
         params.append(provider.strip())
         clauses.append(f"provider = ${len(params)}")
@@ -2474,6 +2479,192 @@ async def admin_explain_trace(request: Request, trace_id: str):
     if row is None:
         return JSONResponse(status_code=404, content={"detail": "Trace not found."})
     return JSONResponse(content=_format_admin_trace_row(row))
+
+
+class AdminRefundAgentRequest(BaseModel):
+    order_id: str = Field(min_length=1, max_length=64)
+    query: str | None = Field(default=None, max_length=1000)
+    model: str = Field(default="auto", min_length=1, max_length=128)
+    prompt_name: str = Field(default="refund_assistant", min_length=1, max_length=64)
+    session_id: str | None = Field(default=None, max_length=128)
+    max_steps: int = Field(default=6, ge=1, le=10)
+
+
+@app.get("/api/admin/agent/orders")
+async def admin_list_agent_orders(request: Request):
+    from agent.refund_agent import seed_tom_demo_orders
+    from shared.redaction import redact_text
+
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+    await seed_tom_demo_orders(request.app.state.db_pool)
+    async with request.app.state.db_pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT o.order_id, o.customer_name, o.item_name, o.amount_inr, o.status,
+                   o.purchased_at, o.notes, r.id AS refund_id, r.amount_inr AS refund_amount_inr,
+                   e.id AS escalation_id
+            FROM mock_orders o
+            LEFT JOIN mock_refunds r ON r.order_id = o.order_id
+            LEFT JOIN mock_escalations e ON e.order_id = o.order_id
+            ORDER BY o.order_id ASC
+            """
+        )
+    orders = []
+    for r in rows:
+        safe_notes, _ = redact_text(r["notes"] or "")
+        orders.append(
+            {
+                "order_id": r["order_id"],
+                "customer_name": r["customer_name"],
+                "item_name": r["item_name"],
+                "amount_inr": float(r["amount_inr"]),
+                "status": r["status"],
+                "purchased_at": r["purchased_at"].isoformat() if r["purchased_at"] else None,
+                "notes": safe_notes,
+                "refund_id": str(r["refund_id"]) if r["refund_id"] is not None else None,
+                "refund_amount_inr": float(r["refund_amount_inr"]) if r["refund_amount_inr"] is not None else None,
+                "escalation_id": str(r["escalation_id"]) if r["escalation_id"] is not None else None,
+            }
+        )
+    return JSONResponse(content={"orders": orders})
+
+
+@app.post("/api/admin/agent/orders/reset")
+async def admin_reset_agent_orders(request: Request):
+    from agent.refund_agent import reset_tom_demo_orders
+
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+    reset_ids = await reset_tom_demo_orders(request.app.state.db_pool)
+    logger.info("agent.demo_orders.reset count=%s", len(reset_ids))
+    return JSONResponse(content={"status": "ok", "reset_orders": reset_ids})
+
+
+async def _ensure_agent_prompt_db(request: Request, prompt_name: str, template: str) -> None:
+    vars_list = _extract_prompt_vars(template, None)
+    vars_json = json.dumps(vars_list)
+    created = False
+    async with request.app.state.db_pool.acquire() as conn:
+        async with conn.transaction():
+            exists = await conn.fetchval("SELECT 1 FROM prompts WHERE name = $1", prompt_name)
+            if exists is not None:
+                return
+            try:
+                await conn.execute(
+                    "INSERT INTO prompts (name, description, active_version) VALUES ($1, $2, 1)",
+                    prompt_name,
+                    "M8 Refund-resolution reference agent system prompt",
+                )
+                await conn.execute(
+                    """
+                    INSERT INTO prompt_versions (prompt_name, version, template, variables, model_hint)
+                    VALUES ($1, 1, $2, $3::jsonb, NULL)
+                    """,
+                    prompt_name,
+                    template,
+                    vars_json,
+                )
+                created = True
+            except asyncpg.UniqueViolationError:
+                created = False
+    if created:
+        await _set_prompt_active_version_redis(request, prompt_name, 1)
+
+
+@app.post("/api/admin/agent/refund")
+async def admin_run_refund_agent(request: Request):
+    from agent.refund_agent import (
+        DEFAULT_PROMPT_NAME,
+        DEFAULT_PROMPT_TEMPLATE,
+        run_refund_agent,
+        seed_tom_demo_orders,
+    )
+
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+    raw_body = await request.body()
+    try:
+        payload = AdminRefundAgentRequest.model_validate_json(raw_body)
+    except ValidationError as exc:
+        return _sanitized_validation_response(exc)
+
+    order_id = payload.order_id.strip()
+    prompt_name = payload.prompt_name.strip()
+    if not _PROMPT_NAME_RE.match(prompt_name):
+        return JSONResponse(status_code=422, content={"detail": "Invalid prompt_name."})
+
+    settings = request.app.state.settings
+    db_pool = request.app.state.db_pool
+    await seed_tom_demo_orders(db_pool)
+    if prompt_name == DEFAULT_PROMPT_NAME:
+        await _ensure_agent_prompt_db(request, prompt_name, DEFAULT_PROMPT_TEMPLATE)
+
+    ephemeral_key_id: int | None = None
+    try:
+        async with db_pool.acquire() as conn:
+            team_id = await conn.fetchval(
+                """
+                INSERT INTO teams (rpm, budget_inr, is_eval, blocked_topics, routing_policy)
+                VALUES (120, 25.00, true, '{}', 'default')
+                RETURNING id
+                """
+            )
+            raw_key, key_prefix, key_hash = generate_api_key()
+            ephemeral_key_id = await conn.fetchval(
+                """
+                INSERT INTO api_keys (team_id, key_prefix, key_hash, label)
+                VALUES ($1, $2, $3, $4)
+                RETURNING id
+                """,
+                team_id,
+                key_prefix,
+                key_hash,
+                f"refund-agent:{order_id}",
+            )
+
+        res = await run_refund_agent(
+            order_id=order_id,
+            user_query=payload.query or f"Please process a refund request for order {order_id}.",
+            gateway_base_url=settings.gateway_internal_url,
+            tomato_api_key=raw_key,
+            db_pool=db_pool,
+            model=payload.model.strip(),
+            prompt_name=prompt_name,
+            session_id=payload.session_id,
+            max_steps=payload.max_steps,
+        )
+        res["team_id"] = int(team_id)
+        if res.get("trace_ids"):
+            async with db_pool.acquire() as conn:
+                pv = await conn.fetchval(
+                    "SELECT prompt_version FROM request_traces WHERE trace_id = $1",
+                    res["trace_ids"][0],
+                )
+                if pv is not None:
+                    res["prompt_version"] = int(pv)
+        logger.info(
+            "agent.refund.completed order_id=%s session_id=%s decision=%s status=%s traces=%s",
+            order_id,
+            res["session_id"],
+            res["decision"],
+            res["status"],
+            len(res["trace_ids"]),
+        )
+        return JSONResponse(content=res)
+    finally:
+        if ephemeral_key_id is not None:
+            try:
+                async with db_pool.acquire() as conn:
+                    await conn.execute(
+                        "UPDATE api_keys SET revoked_at = NOW() WHERE id = $1 AND revoked_at IS NULL",
+                        ephemeral_key_id,
+                    )
+            except Exception:
+                logger.warning("agent.refund.key_revoke_failed order_id=%s", order_id)
 
 
 @app.get("/api/eval/metrics/overview")

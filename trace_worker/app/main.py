@@ -135,8 +135,12 @@ def parse_trace_event(fields: dict[str, Any]) -> dict[str, Any]:
         except (TypeError, ValueError):
             ab_experiment_id = None
 
+    raw_sid = data.get("session_id")
+    session_id = raw_sid.strip()[:128] if isinstance(raw_sid, str) and raw_sid.strip() else None
+
     return {
         "trace_id": trace_id.strip(),
+        "session_id": session_id,
         "team_id": team_id,
         "status_code": status_code,
         "outcome": outcome.strip(),
@@ -174,6 +178,7 @@ async def insert_trace(db_pool: Any, row: dict[str, Any]) -> None:
             """
             INSERT INTO request_traces (
                 trace_id,
+                session_id,
                 team_id,
                 status_code,
                 outcome,
@@ -206,11 +211,12 @@ async def insert_trace(db_pool: Any, row: dict[str, Any]) -> None:
             VALUES (
                 $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                 $11, $12, $13, $14, $15, $16, $17, $18, $19, $20,
-                $21, $22, $23, $24, $25, $26, $27, $28::jsonb, $29
+                $21, $22, $23, $24, $25, $26, $27, $28::jsonb, $29, $30
             )
             ON CONFLICT (trace_id) DO NOTHING
             """,
             row["trace_id"],
+            row["session_id"],
             row["team_id"],
             row["status_code"],
             row["outcome"],
