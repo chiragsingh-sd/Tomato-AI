@@ -5,6 +5,7 @@ from decimal import Decimal
 import hashlib
 import json
 import logging
+import os
 import random
 import re
 import time
@@ -19,6 +20,7 @@ from starlette.background import BackgroundTask
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.adapters import OpenAICompatibleAdapter, ProviderAdapter
+from app.adapters.openai_compat import normalize_completion_body
 from app.cache import (
     ResponseCache,
     build_embedder,
@@ -53,6 +55,7 @@ from app.prompts import (
 from app.resilience import (
     CircuitBreakerStore,
     LatencyTracker,
+    ModelConcurrencyLimiter,
     classify_status,
     compute_backoff_seconds,
 )
@@ -252,6 +255,46 @@ def _with_headers(resp: JSONResponse, headers: dict[str, str]) -> JSONResponse:
     return resp
 
 
+def _attach_x_tomato(
+    body: dict[str, Any],
+    *,
+    resolved_model: str,
+    provider_name: str,
+    fallback: bool,
+    cache_status: str,
+    trace_id: str,
+    attempts: list[str],
+) -> dict[str, Any]:
+    existing_id = body.get("id")
+    keep_id = existing_id if isinstance(existing_id, str) and existing_id.startswith("chatcmpl-") else None
+    clean = normalize_completion_body(body, resolved_model, completion_id=keep_id)
+    clean["x_tomato"] = {
+        "provider": provider_name,
+        "model": resolved_model,
+        "fallback": bool(fallback),
+        "cache": cache_status,
+        "trace_id": trace_id,
+        "attempts": list(attempts),
+    }
+    return clean
+
+
+def _is_empty_reasoning_length(body: Any) -> bool:
+    if not isinstance(body, dict):
+        return False
+    choices = body.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return False
+    ch0 = choices[0]
+    if not isinstance(ch0, dict) or ch0.get("finish_reason") != "length":
+        return False
+    msg = ch0.get("message")
+    if not isinstance(msg, dict) or msg.get("tool_calls"):
+        return False
+    content = msg.get("content")
+    return content is None or (isinstance(content, str) and not content.strip())
+
+
 def _extract_sse_error_code(sse_bytes: bytes) -> str | None:
     if not sse_bytes.startswith(b"data: "):
         return None
@@ -373,10 +416,17 @@ async def lifespan(app: FastAPI):
     app.state.cb = CircuitBreakerStore(
         redis=app.state.redis,
         failure_threshold=settings.cb_failure_threshold,
+        min_request_volume=settings.cb_min_request_volume,
         recovery_timeout_seconds=settings.cb_recovery_timeout_seconds,
         probe_ttl_seconds=settings.cb_probe_ttl_seconds,
+        half_open_max_probes=settings.cb_half_open_max_probes,
+        half_open_success_threshold=settings.cb_half_open_success_threshold,
         default_cooldown_seconds=settings.rate_limit_default_cooldown_seconds,
         max_cooldown_seconds=settings.rate_limit_max_cooldown_seconds,
+    )
+    app.state.concurrency = ModelConcurrencyLimiter(
+        max_concurrent=settings.model_max_concurrency,
+        queue_wait_seconds=settings.model_queue_wait_seconds,
     )
     app.state.latency_tracker = LatencyTracker(
         redis=app.state.redis,
@@ -841,7 +891,11 @@ def _log_attempt(
 async def health(request: Request) -> dict[str, str]:
     async with request.app.state.db_pool.acquire() as conn:
         await conn.fetchval("SELECT 1")
-    return {"status": "ok", "service": "gateway"}
+    return {
+        "status": "ok",
+        "service": "gateway",
+        "commit": os.getenv("GIT_COMMIT") or os.getenv("RENDER_GIT_COMMIT") or "unknown",
+    }
 
 
 @app.get("/v1/models")
@@ -1018,7 +1072,16 @@ async def chat_completions(request: Request):
 
     # Check order: RPM (per key) -> blocked_topics -> redact PII -> budget (before any upstream call).
     rate_limiter: RateLimiter = request.app.state.rate_limiter
-    allowed, retry_after_s = await rate_limiter.check_rpm(team.key_id, team.rpm)
+    allowed, retry_after_s, rl_remaining, rl_reset_s = await rate_limiter.check_rpm_with_info(
+        team.key_id, team.rpm
+    )
+    rl_headers: dict[str, str] = {}
+    if team.rpm is not None:
+        rl_headers = {
+            "X-RateLimit-Limit-Requests": str(team.rpm),
+            "X-RateLimit-Remaining-Requests": str(max(0, rl_remaining)),
+            "X-RateLimit-Reset-Requests": str(max(1, rl_reset_s)),
+        }
     if not allowed:
         logger.info("chat.rejected trace_id=%s team_id=%s outcome=rpm_limit", trace_id, team_id)
         await tracer.emit_trace(
@@ -1035,8 +1098,7 @@ async def chat_completions(request: Request):
             error_code="rate_limit_exceeded",
             raw_prompt=raw_prompt_text,
         )
-        hdrs = _tomato_headers(trace_id)
-        hdrs["Retry-After"] = str(max(1, retry_after_s))
+        hdrs = {**_tomato_headers(trace_id), **rl_headers, "Retry-After": str(max(1, retry_after_s))}
         return _with_headers(
             openai_error(
                 status_code=429,
@@ -1293,20 +1355,21 @@ async def chat_completions(request: Request):
 
     passthrough_headers = filter_passthrough_headers(request.headers, settings.allow_mock_headers)
 
-    # Bypass cache lookup and store when output guardrails, X-Tomato-Chaos, or PII redaction fired.
+    # Bypass cache lookup and store when output guardrails, X-Tomato-Chaos, or PII redaction fired,
+    # or for non-stream ineligible requests (temperature > 0, tools, tool_choice, n != 1).
     effective_cache_bypass = (
         cache_bypass
         or guardrail_active
         or bool(chaos_fail_providers)
         or bool(input_redacted_counts)
     )
-    cache_status = "BYPASS" if effective_cache_bypass else "MISS"
     cache_eligible = is_cache_eligible(
         payload=payload,
         is_stream=is_stream,
         allow_mock_headers=settings.allow_mock_headers,
         passthrough_headers=passthrough_headers,
     )
+    cache_status = "BYPASS" if (effective_cache_bypass or (not is_stream and not cache_eligible)) else "MISS"
     cache: ResponseCache = request.app.state.cache
     prompt_scope = (
         (resolved_prompt_name, resolved_prompt_version, rendered_prompt_text)
@@ -1418,16 +1481,28 @@ async def chat_completions(request: Request):
                     raw_prompt=raw_prompt_text,
                     raw_response=extract_response_text(hit.response_body),
                 )
+                hit_body = _attach_x_tomato(
+                    hit.response_body,
+                    resolved_model=hit.model_id,
+                    provider_name=hit.provider,
+                    fallback=False,
+                    cache_status=hit.status,
+                    trace_id=trace_id,
+                    attempts=["cache"],
+                )
                 return _with_headers(
-                    JSONResponse(status_code=200, content=hit.response_body),
-                    _tomato_headers(
-                        trace_id,
-                        hit.provider,
-                        fallback=False,
-                        attempts=["cache"],
-                        cache_status=hit.status,
-                        guardrail_status="OFF",
-                    ),
+                    JSONResponse(status_code=200, content=hit_body),
+                    {
+                        **_tomato_headers(
+                            trace_id,
+                            hit.provider,
+                            fallback=False,
+                            attempts=["cache"],
+                            cache_status=hit.status,
+                            guardrail_status="OFF",
+                        ),
+                        **rl_headers,
+                    },
                 )
 
         deadline = time.monotonic() + settings.total_request_deadline_seconds
@@ -1438,14 +1513,25 @@ async def chat_completions(request: Request):
         last_provider_name = first_provider_name
         last_was_timeout = False
         attempt_num = 0
+        concurrency: ModelConcurrencyLimiter = request.app.state.concurrency
+        non_chaos_candidates = [c for c in candidates if c.provider.name not in chaos_fail_providers]
+        cand_schedule: list[tuple[Candidate, bool]] = [(c, False) for c in candidates]
+        did_cooldown_wait = False
+        did_lrf_probe = False
 
-        for candidate in candidates:
+        idx_sched = 0
+        while idx_sched < len(cand_schedule):
+            candidate, force_probe = cand_schedule[idx_sched]
+            idx_sched += 1
             provider = candidate.provider
             resolved_model = candidate.model
             adapter: ProviderAdapter = request.app.state.adapters[provider.name]
 
             if provider.name in chaos_fail_providers:
-                # Per-request chaos hook: works on real providers, skips cache, never trips shared CB.
+                # Per-request chaos hook: works on real providers, skips cache, never trips shared CB
+                # unless CHAOS_AFFECTS_SHARED_CB=true.
+                if settings.chaos_affects_shared_cb:
+                    await cb.record_failure(provider.name, is_probe=False, model=resolved_model)
                 attempts.append(f"{provider.name}:chaos_fail")
                 attempted_statuses.append(503)
                 fallback_used = True
@@ -1459,7 +1545,7 @@ async def chat_completions(request: Request):
                     "chaos",
                     "chaos_fail",
                     0,
-                    "untouched",
+                    "mutated" if settings.chaos_affects_shared_cb else "untouched",
                 )
                 continue
 
@@ -1469,7 +1555,10 @@ async def chat_completions(request: Request):
                 attempts.append(f"{provider.name}:deadline")
                 break
 
-            decision = await cb.allow_request(provider.name)
+            if force_probe:
+                decision = "probe"
+            else:
+                decision = await cb.allow_request(provider.name, model=resolved_model)
             if decision in ("cb_open", "cb_probe_busy", "cooldown"):
                 attempts.append(f"{provider.name}:{decision}")
                 fallback_used = True
@@ -1484,13 +1573,61 @@ async def chat_completions(request: Request):
                     0,
                     decision,
                 )
+                if idx_sched == len(cand_schedule) and skipped_only and non_chaos_candidates:
+                    rem_wait = min(settings.cooldown_wait_max_seconds, max(0.0, deadline - time.monotonic() - 0.5))
+                    if not did_cooldown_wait and rem_wait > 0.05:
+                        did_cooldown_wait = True
+                        earliest = await cb.get_earliest_wait_seconds(
+                            [(c.provider.name, c.model) for c in non_chaos_candidates]
+                        )
+                        if earliest is not None and 0.0 < earliest <= rem_wait:
+                            await asyncio.sleep(earliest + 0.05)
+                            cand_schedule.extend((c, False) for c in non_chaos_candidates)
+                            continue
+                    if not did_lrf_probe and (deadline - time.monotonic()) > 0.5:
+                        did_lrf_probe = True
+                        lrf = await cb.pick_least_recently_failed(
+                            [(c.provider.name, c.model) for c in non_chaos_candidates]
+                        )
+                        if lrf is not None:
+                            lrf_cand = next(
+                                (c for c in non_chaos_candidates if c.provider.name == lrf[0] and c.model == lrf[1]),
+                                non_chaos_candidates[0],
+                            )
+                            cand_schedule.append((lrf_cand, True))
+                continue
+
+            conc_wait = min(settings.model_queue_wait_seconds, max(0.0, deadline - time.monotonic() - 0.2))
+            got_slot = await concurrency.acquire(provider.name, resolved_model, timeout_seconds=conc_wait)
+            if not got_slot:
+                attempts.append(f"{provider.name}:concurrency_busy")
+                fallback_used = True
+                _log_attempt(
+                    trace_id,
+                    team_id,
+                    provider.name,
+                    resolved_model,
+                    attempt_num,
+                    "skip",
+                    "concurrency_busy",
+                    0,
+                    decision,
+                )
                 continue
 
             skipped_only = False
             is_probe = decision == "probe"
             last_provider_name = provider.name
             max_retries = 0 if is_probe else max(0, settings.max_retries_per_provider)
+            conc_held = True
 
+            def _release_conc_once() -> None:
+                nonlocal conc_held
+                if conc_held:
+                    conc_held = False
+                    concurrency.release(provider.name, resolved_model)
+
+            stream_handed_off = False
             for retry_idx in range(max_retries + 1):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0.1:
@@ -1513,7 +1650,7 @@ async def chat_completions(request: Request):
                     status_kind = classify_status(result.status_code)
 
                     if status_kind == "ok":
-                        cb_state = await cb.record_success(provider.name, is_probe=is_probe)
+                        cb_state = await cb.record_success(provider.name, is_probe=is_probe, model=resolved_model)
                         await request.app.state.latency_tracker.record(provider.name, resolved_model, latency_ms)
                         attempts.append(f"{provider.name}:{result.status_code}")
                         used_fallback = fallback_used or (provider.name != first_provider_name)
@@ -1540,6 +1677,52 @@ async def chat_completions(request: Request):
                                 release_reserve_tokens=reserved_tokens if not reservation_closed else 0,
                             )
                             reservation_closed = True
+                            # If content is empty with finish_reason="length" due to reasoning starvation,
+                            # retry ONCE on another candidate model/provider (preferring a different provider).
+                            if _is_empty_reasoning_length(response_body) and not active_json_schema:
+                                alt_cands = [
+                                    c for c in non_chaos_candidates
+                                    if (c.provider.name, c.model) != (provider.name, resolved_model)
+                                ]
+                                alt_cands.sort(key=lambda c: 0 if c.provider.name != provider.name else 1)
+                                if alt_cands and (deadline - time.monotonic()) > 1.0:
+                                    alt = alt_cands[0]
+                                    alt_adapter = request.app.state.adapters.get(alt.provider.name)
+                                    if alt_adapter is not None:
+                                        alt_res = await alt_adapter.chat_completion(
+                                            payload=payload,
+                                            resolved_model=alt.model,
+                                            passthrough_headers=passthrough_headers,
+                                            request_timeout_seconds=min(
+                                                settings.provider_request_timeout_seconds,
+                                                max(0.5, deadline - time.monotonic()),
+                                            ),
+                                        )
+                                        attempts.append(f"{alt.provider.name}:reasoning_retry:{alt_res.status_code}")
+                                        if (
+                                            classify_status(alt_res.status_code) == "ok"
+                                            and isinstance(alt_res.body, dict)
+                                            and not _is_empty_reasoning_length(alt_res.body)
+                                        ):
+                                            a_pt, a_bot, a_cost = await _record_usage_ledger(
+                                                request.app.state.db_pool,
+                                                request.app.state.usd_to_inr_rate,
+                                                f"{trace_id}:reasoning_retry",
+                                                team_id,
+                                                alt.provider.name,
+                                                alt.model,
+                                                alt_res.body.get("usage"),
+                                                release_reserve_inr=Decimal("0"),
+                                                release_reserve_tokens=0,
+                                            )
+                                            prompt_tokens += a_pt
+                                            billable_output_tokens += a_bot
+                                            cost_inr += a_cost
+                                            response_body = alt_res.body
+                                            final_headers = dict(alt_res.headers)
+                                            provider = alt.provider
+                                            resolved_model = alt.model
+                                            used_fallback = True
                             if active_json_schema is not None:
                                 is_valid_json, schema_err_summary, bad_content = validate_json_output(
                                     result.body, active_json_schema
@@ -1639,6 +1822,7 @@ async def chat_completions(request: Request):
                                             guardrail_status=guardrail_hdr,
                                         )
                                         fail_hdrs["X-Tomato-Schema-Repaired"] = "false"
+                                        _release_conc_once()
                                         return _with_headers(
                                             openai_error(
                                                 status_code=422,
@@ -1697,6 +1881,7 @@ async def chat_completions(request: Request):
                                         raw_prompt=raw_prompt_text,
                                         extra_redacted_counts=input_redacted_counts or None,
                                     )
+                                    _release_conc_once()
                                     return _with_headers(
                                         openai_error(
                                             status_code=503,
@@ -1755,6 +1940,7 @@ async def chat_completions(request: Request):
                                         )
                                         or None,
                                     )
+                                    _release_conc_once()
                                     return _with_headers(
                                         openai_error(
                                             status_code=422,
@@ -1894,14 +2080,26 @@ async def chat_completions(request: Request):
                         }
                         if schema_repaired:
                             resp_headers["X-Tomato-Schema-Repaired"] = "true"
+                        _release_conc_once()
+                        if isinstance(response_body, dict):
+                            response_body = _attach_x_tomato(
+                                response_body,
+                                resolved_model=resolved_model,
+                                provider_name=provider.name,
+                                fallback=used_fallback,
+                                cache_status=cache_status,
+                                trace_id=trace_id,
+                                attempts=attempts,
+                            )
                         return _with_headers(JSONResponse(status_code=result.status_code, content=response_body), resp_headers)
 
                     if status_kind == "client_error":
                         # Non-retryable client error: never retry, never fall back, never trip CB.
                         if is_probe:
-                            await cb.release_probe(provider.name)
+                            await cb.release_probe(provider.name, model=resolved_model)
+                        _release_conc_once()
                         await _release_once()
-                        cb_state = await cb.get_state(provider.name)
+                        cb_state = await cb.get_state(provider.name, model=resolved_model)
                         attempts.append(f"{provider.name}:{result.status_code}")
                         _log_attempt(
                             trace_id,
@@ -1951,8 +2149,9 @@ async def chat_completions(request: Request):
                             provider.name,
                             result.retry_after,
                             is_probe=is_probe,
+                            model=resolved_model,
                         )
-                        cb_state = await cb.get_state(provider.name)
+                        cb_state = await cb.get_state(provider.name, model=resolved_model)
                         attempts.append(f"{provider.name}:429")
                         attempted_statuses.append(429)
                         last_was_timeout = False
@@ -1971,7 +2170,7 @@ async def chat_completions(request: Request):
                         break  # 0 retries on 429; immediately fall back.
 
                     # Transient failure
-                    cb_state, _ = await cb.record_failure(provider.name, is_probe=is_probe)
+                    cb_state, _ = await cb.record_failure(provider.name, is_probe=is_probe, model=resolved_model)
                     is_timeout = result.error_code == "upstream_timeout" or result.status_code == 504
                     last_was_timeout = is_timeout
                     outcome = "timeout" if is_timeout else str(result.status_code)
@@ -2013,9 +2212,10 @@ async def chat_completions(request: Request):
 
                     if status_kind == "client_error":
                         if is_probe:
-                            await cb.release_probe(provider.name)
+                            await cb.release_probe(provider.name, model=resolved_model)
+                        _release_conc_once()
                         await _release_once()
-                        cb_state = await cb.get_state(provider.name)
+                        cb_state = await cb.get_state(provider.name, model=resolved_model)
                         attempts.append(f"{provider.name}:{status_code}")
                         _log_attempt(
                             trace_id,
@@ -2065,8 +2265,9 @@ async def chat_completions(request: Request):
                             provider.name,
                             error_result.retry_after if error_result else None,
                             is_probe=is_probe,
+                            model=resolved_model,
                         )
-                        cb_state = await cb.get_state(provider.name)
+                        cb_state = await cb.get_state(provider.name, model=resolved_model)
                         attempts.append(f"{provider.name}:429")
                         attempted_statuses.append(429)
                         last_was_timeout = False
@@ -2084,7 +2285,7 @@ async def chat_completions(request: Request):
                         )
                         break
 
-                    cb_state, _ = await cb.record_failure(provider.name, is_probe=is_probe)
+                    cb_state, _ = await cb.record_failure(provider.name, is_probe=is_probe, model=resolved_model)
                     is_timeout = (error_result is not None and error_result.error_code == "upstream_timeout") or status_code == 504
                     last_was_timeout = is_timeout
                     outcome = "timeout" if is_timeout else str(status_code)
@@ -2116,7 +2317,7 @@ async def chat_completions(request: Request):
                 except (asyncio.TimeoutError, StopAsyncIteration) as exc:
                     await close_upstream()
                     latency_ms = int((time.monotonic() - t0) * 1000)
-                    cb_state, _ = await cb.record_failure(provider.name, is_probe=is_probe)
+                    cb_state, _ = await cb.record_failure(provider.name, is_probe=is_probe, model=resolved_model)
                     is_timeout = isinstance(exc, asyncio.TimeoutError)
                     last_was_timeout = is_timeout
                     outcome = "timeout" if is_timeout else "drop_before_first"
@@ -2145,7 +2346,7 @@ async def chat_completions(request: Request):
                 if first_err_code in _STREAM_ERROR_CODES:
                     await close_upstream()
                     latency_ms = int((time.monotonic() - t0) * 1000)
-                    cb_state, _ = await cb.record_failure(provider.name, is_probe=is_probe)
+                    cb_state, _ = await cb.record_failure(provider.name, is_probe=is_probe, model=resolved_model)
                     last_was_timeout = False
                     attempts.append(f"{provider.name}:drop_before_first")
                     attempted_statuses.append(502)
@@ -2170,7 +2371,7 @@ async def chat_completions(request: Request):
 
                 # Valid first chunk received — commit to this provider!
                 latency_ms = int((time.monotonic() - t0) * 1000)
-                cb_state = await cb.record_success(provider.name, is_probe=is_probe)
+                cb_state = await cb.record_success(provider.name, is_probe=is_probe, model=resolved_model)
                 await request.app.state.latency_tracker.record(provider.name, resolved_model, latency_ms)
                 attempts.append(f"{provider.name}:200")
                 used_fallback = fallback_used or (provider.name != first_provider_name)
@@ -2349,7 +2550,7 @@ async def chat_completions(request: Request):
                             if err_code in _STREAM_ERROR_CODES:
                                 stream_state["outcome"] = "stream_interrupted"
                                 stream_state["error_code"] = err_code
-                                await cb.record_failure(prov_name, is_probe=False)
+                                await cb.record_failure(prov_name, is_probe=False, model=resolved_model)
                                 yield chunk
                                 break
                             if await _check_stream_guardrail(chunk):
@@ -2374,12 +2575,14 @@ async def chat_completions(request: Request):
                     finally:
                         await closer()
 
-                async def finalize_stream(closer=close_upstream) -> None:
+                async def finalize_stream(closer=close_upstream, rel_conc=_release_conc_once) -> None:
                     try:
                         await closer()
                     finally:
+                        rel_conc()
                         await settle_stream_once()
 
+                stream_handed_off = True
                 stream_headers = {
                     **_tomato_headers(
                         trace_id,
@@ -2400,6 +2603,9 @@ async def chat_completions(request: Request):
                     headers=stream_headers,
                     background=BackgroundTask(finalize_stream),
                 )
+
+            if not stream_handed_off:
+                _release_conc_once()
 
         # All candidates failed or were skipped.
         await _release_once()
@@ -2470,7 +2676,11 @@ async def chat_completions(request: Request):
         )
 
     try:
-        return await _run_with_reservation()
+        resp = await _run_with_reservation()
+        for rk, rv in rl_headers.items():
+            if rk not in resp.headers:
+                resp.headers[rk] = rv
+        return resp
     finally:
         await _release_once()
 

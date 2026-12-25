@@ -360,7 +360,7 @@ def test_cache_skip_rules_and_invalid_bypass_header():
         json={"model": "auto", "temperature": 0.9, "messages": base_msg},
         timeout=10.0,
     )
-    assert r_temp.headers.get("x-tomato-cache") == "MISS"
+    assert r_temp.headers.get("x-tomato-cache") == "BYPASS"
 
     # tools present -> MISS
     tools = [{"type": "function", "function": {"name": "fn", "parameters": {"type": "object"}}}]
@@ -370,7 +370,7 @@ def test_cache_skip_rules_and_invalid_bypass_header():
         json={"model": "auto", "tools": tools, "messages": base_msg},
         timeout=10.0,
     )
-    assert r_tools.headers.get("x-tomato-cache") == "MISS"
+    assert r_tools.headers.get("x-tomato-cache") == "BYPASS"
 
     # stream=True -> MISS
     with httpx.stream(

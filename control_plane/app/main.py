@@ -175,6 +175,36 @@ async def create_eval_team(request: Request) -> JSONResponse:
     _require_eval_hooks(request)
     settings = request.app.state.settings
 
+    # Per-IP fixed-window rate limit on the public eval hook (fails open on RedisError).
+    if settings.eval_hook_ip_rpm > 0:
+        xff = request.headers.get("x-forwarded-for", "")
+        client_ip = (xff.split(",")[0].strip() if xff else "") or (
+            request.client.host if request.client else "unknown"
+        )
+        bucket = int(time.time()) // 60
+        ip_key = f"rpm:eval_hook:{client_ip}:{bucket}"
+        try:
+            redis_cli: Redis = request.app.state.redis
+            cnt = await redis_cli.incr(ip_key)
+            if cnt == 1:
+                await redis_cli.expire(ip_key, 65)
+            if cnt > settings.eval_hook_ip_rpm:
+                ttl = max(1, int(await redis_cli.ttl(ip_key)))
+                return JSONResponse(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    headers={"Retry-After": str(ttl)},
+                    content={
+                        "error": {
+                            "message": "Eval hook IP rate limit exceeded.",
+                            "type": "rate_limit_error",
+                            "param": None,
+                            "code": "rate_limit_exceeded",
+                        }
+                    },
+                )
+        except RedisError:
+            logger.warning("redis error in eval_hook ip limit failing open")
+
     raw_body = await request.body()
     if raw_body.strip():
         try:

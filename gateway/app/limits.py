@@ -112,21 +112,34 @@ class RateLimiter:
     def __init__(self, redis: Redis) -> None:
         self._redis = redis
 
+    async def check_rpm_with_info(self, key_id: int, rpm_limit: int | None) -> tuple[bool, int, int, int]:
+        """Return (allowed, retry_after_seconds, remaining, reset_seconds).
+
+        When rpm_limit is None, remaining is -1 and reset is 0 (unlimited).
+        Fails open on RedisError so a Redis blip never bricks the gateway.
+        """
+        if rpm_limit is None:
+            return True, 0, -1, 0
+        now = int(time.time())
+        bucket = now // 60
+        reset_s = max(1, 60 - (now % 60))
+        key = f"rpm:key:{key_id}:{bucket}"
+        try:
+            res = await self._redis.eval(_RPM_SCRIPT, 1, key, str(rpm_limit), "65")
+            allowed = int(res[0]) == 1
+            current = int(res[1])
+            ttl = max(1, int(res[2]))
+            remaining = max(0, rpm_limit - current)
+            return allowed, (0 if allowed else ttl), remaining, ttl
+        except RedisError:
+            logger.warning("redis error in check_rpm key_id=%s failing open", key_id)
+            return True, 0, rpm_limit, reset_s
+
     async def check_rpm(self, key_id: int, rpm_limit: int | None) -> tuple[bool, int]:
         """Return (allowed, retry_after_seconds).
 
         When rpm_limit is None, the key is unlimited.
         Fails open on RedisError so a Redis blip never bricks the gateway.
         """
-        if rpm_limit is None:
-            return True, 0
-        bucket = int(time.time()) // 60
-        key = f"rpm:key:{key_id}:{bucket}"
-        try:
-            res = await self._redis.eval(_RPM_SCRIPT, 1, key, str(rpm_limit), "65")
-            allowed = int(res[0]) == 1
-            ttl = max(1, int(res[2]))
-            return allowed, 0 if allowed else ttl
-        except RedisError:
-            logger.warning("redis error in check_rpm key_id=%s failing open", key_id)
-            return True, 0
+        allowed, retry_after, _remaining, _reset = await self.check_rpm_with_info(key_id, rpm_limit)
+        return allowed, retry_after

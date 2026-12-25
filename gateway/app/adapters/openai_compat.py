@@ -11,6 +11,7 @@ from typing import Any
 import httpx
 
 from app.adapters.base import ProviderAdapter, UpstreamResult
+from shared.pricing import extract_billable_tokens
 from shared.providers import ProviderConfig
 
 logger = logging.getLogger("gateway.adapter")
@@ -34,17 +35,70 @@ def _sanitize_usage(raw_usage: Any) -> dict[str, Any] | None:
         for v in (prompt_tokens, completion_tokens, total_tokens)
     ):
         return None
+    tokens = extract_billable_tokens(raw_usage)
+    billable_out = tokens.billable_output_tokens
     sanitized: dict[str, Any] = {
-        "prompt_tokens": prompt_tokens,
-        "completion_tokens": completion_tokens,
-        "total_tokens": total_tokens,
+        "prompt_tokens": tokens.prompt_tokens,
+        "completion_tokens": billable_out,
+        "total_tokens": tokens.prompt_tokens + billable_out,
     }
-    details = raw_usage.get("completion_tokens_details")
-    if isinstance(details, dict):
-        rt = details.get("reasoning_tokens")
-        if isinstance(rt, int) and not isinstance(rt, bool) and rt >= 0:
-            sanitized["completion_tokens_details"] = {"reasoning_tokens": rt}
+    if tokens.reasoning_tokens > 0:
+        sanitized["completion_tokens_details"] = {"reasoning_tokens": tokens.reasoning_tokens}
     return sanitized
+
+
+def normalize_completion_body(
+    raw_body: dict[str, Any],
+    resolved_model: str,
+    *,
+    completion_id: str | None = None,
+) -> dict[str, Any]:
+    """Return strict standard OpenAI chat.completion shape with our own ID."""
+    out_id = completion_id or f"chatcmpl-{uuid.uuid4().hex[:24]}"
+    created_raw = raw_body.get("created")
+    created = (
+        created_raw
+        if isinstance(created_raw, int) and not isinstance(created_raw, bool)
+        else int(time.time())
+    )
+
+    norm_choices: list[dict[str, Any]] = []
+    raw_choices = raw_body.get("choices")
+    if isinstance(raw_choices, list):
+        for idx, ch in enumerate(raw_choices):
+            if not isinstance(ch, dict):
+                continue
+            ch_idx = ch.get("index")
+            index = ch_idx if isinstance(ch_idx, int) and not isinstance(ch_idx, bool) else idx
+            raw_msg = ch.get("message") if isinstance(ch.get("message"), dict) else {}
+            msg: dict[str, Any] = {
+                "role": str(raw_msg.get("role") or "assistant"),
+                "content": raw_msg.get("content") if "content" in raw_msg else None,
+            }
+            if isinstance(raw_msg.get("tool_calls"), list):
+                # Keep extra_content.google.thought_signature on tool_calls (required by Gemini follow-ups).
+                msg["tool_calls"] = raw_msg["tool_calls"]
+            if "refusal" in raw_msg and raw_msg["refusal"] is not None:
+                msg["refusal"] = raw_msg["refusal"]
+            norm_choices.append(
+                {
+                    "index": index,
+                    "message": msg,
+                    "finish_reason": ch.get("finish_reason"),
+                }
+            )
+
+    normalized: dict[str, Any] = {
+        "id": out_id,
+        "object": "chat.completion",
+        "created": created,
+        "model": resolved_model,
+        "choices": norm_choices,
+    }
+    clean_usage = _sanitize_usage(raw_body.get("usage"))
+    if clean_usage is not None:
+        normalized["usage"] = clean_usage
+    return normalized
 
 
 def _sse_bytes(obj: dict[str, Any]) -> bytes:
@@ -199,8 +253,11 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                 cleaned_messages.append(msg)
             prepared["messages"] = cleaned_messages
 
-        if self.provider.reasoning_effort_default and "reasoning_effort" not in prepared:
-            prepared["reasoning_effort"] = self.provider.reasoning_effort_default
+        if "reasoning_effort" not in prepared:
+            if self.provider.reasoning_effort_default:
+                prepared["reasoning_effort"] = self.provider.reasoning_effort_default
+            elif any(tok in resolved_model.lower() for tok in ("gpt-oss", "gemini-3")):
+                prepared["reasoning_effort"] = "low"
 
         return prepared
 
@@ -297,7 +354,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                 error_message=f"Upstream provider '{self.provider.name}' returned invalid JSON object.",
             )
 
-        body["model"] = resolved_model
+        body = normalize_completion_body(body, resolved_model)
 
         inspect_headers = {
             k: v
@@ -406,7 +463,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             saw_done = False
             saw_finish_reason = False
             latest_usage: dict[str, Any] | None = None
-            last_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
+            stream_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
             last_created = int(time.time())
 
             try:
@@ -422,16 +479,10 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                         if not isinstance(chunk, dict):
                             continue
 
-                        # Track metadata for a possible final usage chunk.
-                        if isinstance(chunk.get("id"), str):
-                            last_id = chunk["id"]
                         if isinstance(chunk.get("created"), int) and not isinstance(chunk.get("created"), bool):
                             last_created = chunk["created"]
 
-                        # Always report the actual upstream model served.
-                        chunk["model"] = resolved_model
-
-                        # Never accumulate/sum usage — keep only the latest non-null object.
+                        # Never accumulate/sum usage — keep only the latest normalized object.
                         chunk_usage = _sanitize_usage(chunk.pop("usage", None))
                         if chunk_usage is not None:
                             latest_usage = chunk_usage
@@ -439,35 +490,61 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                                 usage_sink["usage"] = chunk_usage
 
                         choices = chunk.get("choices")
-                        if not isinstance(choices, list):
+                        if not isinstance(choices, list) or len(choices) == 0:
                             continue
 
-                        # Skip pure-usage chunks from upstream; we emit at most one at the end.
-                        if len(choices) == 0:
-                            continue
-
-                        for choice in choices:
+                        norm_choices: list[dict[str, Any]] = []
+                        for idx_c, choice in enumerate(choices):
                             if not isinstance(choice, dict):
                                 continue
-                            delta = choice.get("delta")
-                            if isinstance(delta, dict):
-                                tool_calls = delta.get("tool_calls")
-                                if isinstance(tool_calls, list) and tool_calls:
-                                    saw_tool_call = True
-                                    for idx, tc in enumerate(tool_calls):
-                                        if isinstance(tc, dict):
-                                            tc_idx = tc.get("index")
-                                            if not isinstance(tc_idx, int) or isinstance(tc_idx, bool):
-                                                tc["index"] = idx
+                            raw_delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
+                            # Drop non-standard reasoning/channel deltas.
+                            clean_delta: dict[str, Any] = {}
+                            for dk in ("role", "content", "tool_calls", "refusal"):
+                                if dk in raw_delta:
+                                    clean_delta[dk] = raw_delta[dk]
+
+                            tool_calls = clean_delta.get("tool_calls")
+                            if isinstance(tool_calls, list) and tool_calls:
+                                saw_tool_call = True
+                                for idx, tc in enumerate(tool_calls):
+                                    if isinstance(tc, dict):
+                                        tc_idx = tc.get("index")
+                                        if not isinstance(tc_idx, int) or isinstance(tc_idx, bool):
+                                            tc["index"] = idx
 
                             finish_reason = choice.get("finish_reason")
                             if finish_reason is not None:
                                 saw_finish_reason = True
                             # Gemini quirk: terminal chunk may say "stop" even after tool_calls.
                             if saw_tool_call and finish_reason == "stop":
-                                choice["finish_reason"] = "tool_calls"
+                                finish_reason = "tool_calls"
 
-                        yield _sse_bytes(chunk)
+                            # Skip empty chunks left after dropping reasoning/channel deltas.
+                            if not clean_delta and finish_reason is None:
+                                continue
+
+                            c_idx = choice.get("index")
+                            norm_choices.append(
+                                {
+                                    "index": c_idx if isinstance(c_idx, int) and not isinstance(c_idx, bool) else idx_c,
+                                    "delta": clean_delta,
+                                    "finish_reason": finish_reason,
+                                }
+                            )
+
+                        if not norm_choices:
+                            continue
+
+                        yield _sse_bytes(
+                            {
+                                "id": stream_id,
+                                "object": "chat.completion.chunk",
+                                "created": last_created,
+                                "model": resolved_model,
+                                "choices": norm_choices,
+                            }
+                        )
                 except (httpx.HTTPError, asyncio.TimeoutError):
                     logger.warning("upstream stream interrupted provider=%s", self.provider.name)
                     yield _sse_bytes(
@@ -499,7 +576,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                 if client_include_usage and latest_usage is not None:
                     yield _sse_bytes(
                         {
-                            "id": last_id,
+                            "id": stream_id,
                             "object": "chat.completion.chunk",
                             "created": last_created,
                             "model": resolved_model,

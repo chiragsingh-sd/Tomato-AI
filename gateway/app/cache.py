@@ -307,7 +307,7 @@ def is_cache_eligible(
             return False
     temp = payload.get("temperature")
     if temp is not None:
-        if isinstance(temp, bool) or not isinstance(temp, (int, float)) or temp > 0.2:
+        if isinstance(temp, bool) or not isinstance(temp, (int, float)) or temp > 0:
             return False
     return True
 
