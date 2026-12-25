@@ -28,6 +28,8 @@ from pydantic_settings import BaseSettings
 from redis.asyncio import Redis
 from redis.exceptions import RedisError, ResponseError
 
+from shared.db_url import create_pg_pool
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logger = logging.getLogger("trace_worker")
 
@@ -396,7 +398,7 @@ async def run_worker() -> None:
     db_pool: asyncpg.Pool | None = None
     for attempt in range(1, 11):
         try:
-            db_pool = await asyncpg.create_pool(settings.database_url, min_size=1, max_size=5)
+            db_pool = await create_pg_pool(settings.database_url, min_size=1, max_size=3)
             break
         except Exception:
             logger.warning("trace_worker.db_connect_retry attempt=%s", attempt)

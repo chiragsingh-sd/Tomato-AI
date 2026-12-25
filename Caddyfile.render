@@ -1,0 +1,27 @@
+{
+    admin off
+}
+
+:{$PORT:8080} {
+    handle /v1/* {
+        reverse_proxy 127.0.0.1:8000 {
+            flush_interval -1
+        }
+    }
+
+    handle /api/* {
+        reverse_proxy 127.0.0.1:8001
+    }
+
+    handle /dashboard* {
+        reverse_proxy 127.0.0.1:8001
+    }
+
+    handle /admin* {
+        reverse_proxy 127.0.0.1:8001
+    }
+
+    handle {
+        respond "Not Found" 404
+    }
+}

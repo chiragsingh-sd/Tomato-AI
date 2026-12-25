@@ -1,0 +1,39 @@
+FROM caddy:2.8.4-alpine AS caddy-bin
+
+FROM python:3.12-slim
+
+WORKDIR /app
+
+COPY --from=caddy-bin /usr/bin/caddy /usr/bin/caddy
+
+# Install Python dependencies once across gateway, control-plane, and trace-worker.
+COPY gateway/requirements.txt /tmp/req-gateway.txt
+COPY control_plane/requirements.txt /tmp/req-cp.txt
+COPY trace_worker/requirements.txt /tmp/req-tw.txt
+RUN sort -u /tmp/req-gateway.txt /tmp/req-cp.txt /tmp/req-tw.txt > /tmp/requirements.txt \
+    && pip install --no-cache-dir -r /tmp/requirements.txt \
+    && rm -f /tmp/req-*.txt /tmp/requirements.txt
+
+COPY shared ./shared
+COPY migrations ./migrations
+COPY evals ./evals
+COPY agent ./agent
+COPY gateway/app ./svc_gateway/app
+COPY control_plane/app ./svc_control_plane/app
+COPY trace_worker/app ./svc_trace_worker/app
+COPY Caddyfile.render ./Caddyfile.render
+COPY render/supervisor.py ./render_supervisor.py
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    MIGRATIONS_DIR=/app/migrations \
+    EVAL_HOOKS_ENABLED=true \
+    TEST_EVAL_ROUTES_ENABLED=false \
+    ALLOW_MOCK_HEADERS=false \
+    DEFAULT_PROVIDER=groq \
+    EMBEDDING_PROVIDER=gemini \
+    DB_POOL_MIN_SIZE=1 \
+    DB_POOL_MAX_SIZE=4 \
+    PORT=8080
+
+CMD ["python", "/app/render_supervisor.py"]
