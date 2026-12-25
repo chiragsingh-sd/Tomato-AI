@@ -2324,6 +2324,139 @@ async def admin_top_spend_yesterday(request: Request):
     )
 
 
+def _format_admin_trace_row(row) -> dict:
+    rc = row["redacted_counts"]
+    if isinstance(rc, str):
+        rc = json.loads(rc)
+    return {
+        "trace_id": row["trace_id"],
+        "team_id": int(row["team_id"]) if row["team_id"] is not None else None,
+        "status_code": int(row["status_code"]),
+        "outcome": row["outcome"],
+        "requested_model": row["requested_model"],
+        "policy_name": row["policy_name"],
+        "prompt_name": row["prompt_name"],
+        "prompt_version": int(row["prompt_version"]) if row["prompt_version"] is not None else None,
+        "provider": row["provider"],
+        "model_id": row["model_id"],
+        "cache_status": row["cache_status"],
+        "fallback_used": bool(row["fallback_used"]),
+        "attempts": row["attempts"],
+        "schema_repair_attempted": bool(row["schema_repair_attempted"]),
+        "schema_repaired": bool(row["schema_repaired"]),
+        "is_stream": bool(row["is_stream"]),
+        "latency_ms": int(row["latency_ms"]),
+        "queue_wait_ms": int(row["queue_wait_ms"] or 0),
+        "overhead_ms": int(row["overhead_ms"] or 0),
+        "prompt_tokens": int(row["prompt_tokens"]),
+        "billable_output_tokens": int(row["billable_output_tokens"]),
+        "cost_inr": str(row["cost_inr"]),
+        "error_code": row["error_code"],
+        "prompt_preview": row["prompt_preview"],
+        "response_preview": row["response_preview"],
+        "redacted_counts": rc if isinstance(rc, dict) else {},
+        "created_at": row["created_at"].isoformat() if row["created_at"] else None,
+    }
+
+
+_ADMIN_TRACE_COLUMNS = """
+    trace_id, team_id, status_code, outcome, requested_model, policy_name,
+    prompt_name, prompt_version, provider, model_id, cache_status,
+    fallback_used, attempts, schema_repair_attempted, schema_repaired,
+    is_stream, latency_ms, queue_wait_ms, overhead_ms, prompt_tokens,
+    billable_output_tokens, cost_inr, error_code, prompt_preview,
+    response_preview, redacted_counts, created_at
+"""
+
+
+@app.get("/api/admin/traces")
+async def admin_list_traces(
+    request: Request,
+    limit: int = 50,
+    offset: int = 0,
+    team_id: int | None = None,
+    provider: str | None = None,
+    model_id: str | None = None,
+    outcome: str | None = None,
+    status_code: int | None = None,
+    min_status_code: int | None = None,
+    cache_status: str | None = None,
+    fallback_used: bool | None = None,
+    prompt_name: str | None = None,
+    prompt_version: int | None = None,
+    since_hours: int | None = None,
+):
+    auth_err = _require_admin_auth(request)
+    if auth_err is not None:
+        return auth_err
+
+    clamped_limit = max(1, min(100, int(limit)))
+    clamped_offset = max(0, int(offset))
+    clauses: list[str] = []
+    params: list[object] = []
+
+    if team_id is not None:
+        params.append(int(team_id))
+        clauses.append(f"team_id = ${len(params)}")
+    if provider is not None and provider.strip():
+        params.append(provider.strip())
+        clauses.append(f"provider = ${len(params)}")
+    if model_id is not None and model_id.strip():
+        params.append(model_id.strip())
+        clauses.append(f"model_id = ${len(params)}")
+    if outcome is not None and outcome.strip():
+        params.append(outcome.strip())
+        clauses.append(f"outcome = ${len(params)}")
+    if status_code is not None:
+        params.append(int(status_code))
+        clauses.append(f"status_code = ${len(params)}")
+    if min_status_code is not None:
+        params.append(int(min_status_code))
+        clauses.append(f"status_code >= ${len(params)}")
+    if cache_status is not None and cache_status.strip():
+        params.append(cache_status.strip().upper())
+        clauses.append(f"cache_status = ${len(params)}")
+    if fallback_used is not None:
+        params.append(bool(fallback_used))
+        clauses.append(f"fallback_used = ${len(params)}")
+    if prompt_name is not None and prompt_name.strip():
+        params.append(prompt_name.strip())
+        clauses.append(f"prompt_name = ${len(params)}")
+    if prompt_version is not None:
+        params.append(int(prompt_version))
+        clauses.append(f"prompt_version = ${len(params)}")
+    if since_hours is not None:
+        clamped_hours = max(1, min(720, int(since_hours)))
+        params.append(clamped_hours)
+        clauses.append(f"created_at >= NOW() - (${len(params)} * INTERVAL '1 hour')")
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    count_sql = f"SELECT COUNT(*)::bigint FROM request_traces {where_sql}"
+    list_params = [*params, clamped_limit, clamped_offset]
+    list_sql = f"""
+        SELECT {_ADMIN_TRACE_COLUMNS}
+        FROM request_traces
+        {where_sql}
+        ORDER BY created_at DESC, id DESC
+        LIMIT ${len(params) + 1}
+        OFFSET ${len(params) + 2}
+    """
+
+    async with request.app.state.db_pool.acquire() as conn:
+        total = int(await conn.fetchval(count_sql, *params) or 0)
+        rows = await conn.fetch(list_sql, *list_params)
+
+    return JSONResponse(
+        content={
+            "traces": [_format_admin_trace_row(r) for r in rows],
+            "total": total,
+            "limit": clamped_limit,
+            "offset": clamped_offset,
+            "has_more": (clamped_offset + len(rows)) < total,
+        }
+    )
+
+
 @app.get("/api/admin/traces/{trace_id}")
 async def admin_explain_trace(request: Request, trace_id: str):
     auth_err = _require_admin_auth(request)
@@ -2331,13 +2464,8 @@ async def admin_explain_trace(request: Request, trace_id: str):
         return auth_err
     async with request.app.state.db_pool.acquire() as conn:
         row = await conn.fetchrow(
-            """
-            SELECT
-                trace_id, team_id, status_code, outcome, requested_model, policy_name,
-                prompt_name, prompt_version, provider, model_id, cache_status,
-                fallback_used, attempts, schema_repair_attempted, schema_repaired,
-                is_stream, latency_ms, prompt_tokens, billable_output_tokens,
-                cost_inr, error_code, redacted_counts, created_at
+            f"""
+            SELECT {_ADMIN_TRACE_COLUMNS}
             FROM request_traces
             WHERE trace_id = $1
             """,
@@ -2345,36 +2473,7 @@ async def admin_explain_trace(request: Request, trace_id: str):
         )
     if row is None:
         return JSONResponse(status_code=404, content={"detail": "Trace not found."})
-    rc = row["redacted_counts"]
-    if isinstance(rc, str):
-        rc = json.loads(rc)
-    return JSONResponse(
-        content={
-            "trace_id": row["trace_id"],
-            "team_id": int(row["team_id"]) if row["team_id"] is not None else None,
-            "status_code": int(row["status_code"]),
-            "outcome": row["outcome"],
-            "requested_model": row["requested_model"],
-            "policy_name": row["policy_name"],
-            "prompt_name": row["prompt_name"],
-            "prompt_version": int(row["prompt_version"]) if row["prompt_version"] is not None else None,
-            "provider": row["provider"],
-            "model_id": row["model_id"],
-            "cache_status": row["cache_status"],
-            "fallback_used": bool(row["fallback_used"]),
-            "attempts": row["attempts"],
-            "schema_repair_attempted": bool(row["schema_repair_attempted"]),
-            "schema_repaired": bool(row["schema_repaired"]),
-            "is_stream": bool(row["is_stream"]),
-            "latency_ms": int(row["latency_ms"]),
-            "prompt_tokens": int(row["prompt_tokens"]),
-            "billable_output_tokens": int(row["billable_output_tokens"]),
-            "cost_inr": str(row["cost_inr"]),
-            "error_code": row["error_code"],
-            "redacted_counts": rc if isinstance(rc, dict) else {},
-            "created_at": row["created_at"].isoformat() if row["created_at"] else None,
-        }
-    )
+    return JSONResponse(content=_format_admin_trace_row(row))
 
 
 @app.get("/api/eval/metrics/overview")
@@ -2782,31 +2881,114 @@ async def list_eval_providers(request: Request) -> dict[str, list[str]]:
     return {"providers": [p.name for p in request.app.state.providers]}
 
 
+_CB_STATE_PRECEDENCE = {"closed": 1, "half_open": 2, "open": 3}
+
+
+def _decode_redis_str(raw) -> str | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8")
+    return str(raw)
+
+
+def _parse_optional_float(raw) -> float | None:
+    text = _decode_redis_str(raw)
+    if text is None or text == "":
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def _parse_optional_int(raw, default: int = 0) -> int:
+    text = _decode_redis_str(raw)
+    if text is None or text == "":
+        return default
+    try:
+        return int(float(text))
+    except ValueError:
+        return default
+
+
+async def _read_bucket_health(redis: Redis, provider: str, model_id: str, *, now: float) -> dict:
+    """Read per-(provider, model) CB/cooldown Redis keys matching gateway/app/resilience.py."""
+    b = f"{provider}:{model_id}"
+    state_raw, failures_raw, requests_raw, open_until_raw, cooldown_raw, last_fail_raw = await redis.mget(
+        f"cb:{b}:state",
+        f"cb:{b}:failures",
+        f"cb:{b}:requests",
+        f"cb:{b}:open_until",
+        f"rl:{b}:cooldown_until",
+        f"cb:{b}:last_failure_ts",
+    )
+    state = _decode_redis_str(state_raw) or "closed"
+    open_until = _parse_optional_float(open_until_raw)
+    if state == "open" and open_until is not None and now >= open_until:
+        state = "half_open"
+    cooldown_until = _parse_optional_float(cooldown_raw)
+    if cooldown_until is not None and now >= cooldown_until:
+        cooldown_until = None
+    return {
+        "state": state,
+        "consecutive_failures": _parse_optional_int(failures_raw, 0),
+        "requests": _parse_optional_int(requests_raw, 0),
+        "open_until": open_until,
+        "cooldown_until": cooldown_until,
+        "last_failure_ts": _parse_optional_float(last_fail_raw),
+    }
+
+
+def _rollup_provider_health(models_health: dict[str, dict], *, now: float) -> dict:
+    """Roll up per-model CB/cooldown states strictly from models (ignores legacy cb:{provider}:* keys)."""
+    if not models_health:
+        return {
+            "state": "closed",
+            "consecutive_failures": 0,
+            "open_until": None,
+            "cooldown_until": None,
+            "models": {},
+        }
+    worst_state = "closed"
+    max_failures = 0
+    future_open_untils: list[float] = []
+    all_open_untils: list[float] = []
+    active_cooldowns: list[float] = []
+    for entry in models_health.values():
+        st = entry["state"]
+        if _CB_STATE_PRECEDENCE.get(st, 0) > _CB_STATE_PRECEDENCE.get(worst_state, 0):
+            worst_state = st
+        max_failures = max(max_failures, int(entry["consecutive_failures"]))
+        ou = entry["open_until"]
+        if ou is not None:
+            all_open_untils.append(ou)
+            if ou > now:
+                future_open_untils.append(ou)
+        cd = entry["cooldown_until"]
+        if cd is not None and cd > now:
+            active_cooldowns.append(cd)
+    rolled_open_until = max(future_open_untils) if future_open_untils else (max(all_open_untils) if all_open_untils else None)
+    rolled_cooldown_until = max(active_cooldowns) if active_cooldowns else None
+    return {
+        "state": worst_state,
+        "consecutive_failures": max_failures,
+        "open_until": rolled_open_until,
+        "cooldown_until": rolled_cooldown_until,
+        "models": models_health,
+    }
+
+
 async def _providers_health_payload(request: Request) -> dict[str, dict]:
     redis: Redis = request.app.state.redis
     now = time.time()
     result: dict[str, dict] = {}
     for p in request.app.state.providers:
-        name = p.name
-        state_raw, failures_raw, open_until_raw, cooldown_raw = await redis.mget(
-            f"cb:{name}:state",
-            f"cb:{name}:failures",
-            f"cb:{name}:open_until",
-            f"rl:{name}:cooldown_until",
-        )
-        state = state_raw or "closed"
-        open_until = float(open_until_raw) if open_until_raw else None
-        if state == "open" and open_until is not None and now >= open_until:
-            state = "half_open"
-        cooldown_until = float(cooldown_raw) if cooldown_raw else None
-        if cooldown_until is not None and now >= cooldown_until:
-            cooldown_until = None
-        result[name] = {
-            "state": state,
-            "consecutive_failures": int(failures_raw) if failures_raw else 0,
-            "open_until": open_until,
-            "cooldown_until": cooldown_until,
-        }
+        model_ids = list(p.models) if p.models else ([p.default_model] if p.default_model else [])
+        models_health: dict[str, dict] = {}
+        for model_id in model_ids:
+            models_health[model_id] = await _read_bucket_health(redis, p.name, model_id, now=now)
+        result[p.name] = _rollup_provider_health(models_health, now=now)
     return {"providers": result}
 
 
