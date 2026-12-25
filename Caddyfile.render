@@ -1,28 +1,36 @@
 {
-    admin off
-    auto_https off
+	admin off
+	auto_https off
 }
 
 :{$PORT:10000} {
-    handle /v1/* {
-        reverse_proxy 127.0.0.1:8000 {
-            flush_interval -1
-        }
-    }
+	handle / {
+		redir /dashboard 302
+	}
 
-    handle /api/* {
-        reverse_proxy 127.0.0.1:8001
-    }
+	handle /health {
+		reverse_proxy 127.0.0.1:8000
+	}
 
-    handle /dashboard* {
-        reverse_proxy 127.0.0.1:8001
-    }
+	handle /v1/* {
+		reverse_proxy 127.0.0.1:8000 {
+			flush_interval -1
+		}
+	}
 
-    handle /admin* {
-        reverse_proxy 127.0.0.1:8001
-    }
+	handle /api/* {
+		reverse_proxy 127.0.0.1:8001
+	}
 
-    handle {
-        respond "Not Found" 404
-    }
+	handle /dashboard* {
+		reverse_proxy 127.0.0.1:8001
+	}
+
+	handle /admin* {
+		reverse_proxy 127.0.0.1:8001
+	}
+
+	handle {
+		respond "Not Found" 404
+	}
 }
