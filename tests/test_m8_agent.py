@@ -349,3 +349,9 @@ def test_admin_agent_endpoints_require_auth() -> None:
         kw = {"json": {"order_id": "TOM-1001"}} if path.endswith("/refund") else {}
         assert client.request(method, path, **kw).status_code == 401
         assert client.request(method, path, headers={"X-Admin-Key": "wrong"}, **kw).status_code == 401
+
+
+def test_trace_worker_insert_jsonb_cast_matches_redacted_counts() -> None:
+    tw_src = (ROOT_DIR / "trace_worker" / "app" / "main.py").read_text(encoding="utf-8")
+    assert "$28, $29::jsonb, $30" in tw_src
+    assert "$28::jsonb" not in tw_src

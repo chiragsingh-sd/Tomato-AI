@@ -767,6 +767,8 @@ async def run_refund_agent(
                 elif fn_name == "lookup_order":
                     if result.get("refund_id") and not refund_id:
                         refund_id = str(result["refund_id"])
+                    if result.get("refund_exists") and issued_amount is None:
+                        idempotent_replay = True
                     if result.get("escalation_id") and not escalation_id:
                         escalation_id = str(result["escalation_id"])
                 messages.append(
