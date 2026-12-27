@@ -57,8 +57,8 @@ These credentials are for evaluation only and will be revoked after judging. The
 | Purpose | Value |
 |---|---|
 | Gateway base URL | `https://tomato-ai-4mib.onrender.com/v1` |
-| Demo API key (10 requests/min, ₹5 budget) | `tmt_YbyvIwfEkKa20GHJpf8BPNPphWPLbNk4SEe0tvfkwdg` |
-| Dashboard viewer key (read-only) | `view_YbyvIwfEkKa20GHJpf8BPNPphWPLbNk4SEe0tvfkwdg` |
+| Demo API key (10 requests/min, ₹5 budget) | `tmt_MxJiOsgOMiDE-WJt5TD8VJVTmrt6F4xSmkqG5f6IGks` |
+| Dashboard viewer key (read-only) | `view_PhL9mVzT9EJCck-LaL-rKjUdiJfvTqlERr4osrbKt20` |
 | Dashboard | https://tomato-ai-4mib.onrender.com/dashboard |
 
 ### How to use them
