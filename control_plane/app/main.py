@@ -140,10 +140,10 @@ async def seed_demo_team(
     db_pool,
     *,
     demo_api_key: str,
-    rpm: int = 120,
-    budget_inr: float = 100.0,
+    rpm: int = 10,
+    budget_inr: float = 5.0,
 ) -> int | None:
-    """Idempotently seed a demo evaluator team from DEMO_TEAM_API_KEY env var (never logs the key)."""
+    """Idempotently seed or update limits for the demo evaluator team from DEMO_TEAM_API_KEY (never logs the key)."""
     clean_key = (demo_api_key or "").strip()
     if not clean_key:
         return None
@@ -153,11 +153,22 @@ async def seed_demo_team(
     key_prefix = clean_key[:8]
     async with db_pool.acquire() as conn:
         existing_tid = await conn.fetchval(
-            "SELECT team_id FROM api_keys WHERE key_hash = $1 AND revoked_at IS NULL",
+            "SELECT team_id FROM api_keys WHERE key_hash = $1",
             key_hash,
         )
         if existing_tid is not None:
-            logger.info("demo_team already seeded team_id=%s", existing_tid)
+            await conn.execute(
+                "UPDATE teams SET rpm = $1, budget_inr = $2 WHERE id = $3",
+                int(rpm),
+                float(budget_inr),
+                int(existing_tid),
+            )
+            logger.info(
+                "demo_team updated team_id=%s rpm=%s budget_inr=%s",
+                existing_tid,
+                int(rpm),
+                float(budget_inr),
+            )
             return int(existing_tid)
         async with conn.transaction():
             tid = await conn.fetchval(

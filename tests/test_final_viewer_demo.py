@@ -161,8 +161,18 @@ def test_viewer_key_read_only_admin_unchanged_and_wrong_key_401() -> None:
     assert client.get("/api/admin/teams", headers=a_hdr).status_code == 200
 
 
-def test_seed_demo_team_is_idempotent() -> None:
+def test_seed_demo_team_is_idempotent(monkeypatch) -> None:
     from shared.keys import hash_api_key
+
+    base_env = {
+        "database_url": "postgresql://u:p@localhost/db",
+        "providers_config": '[{"name":"groq","url":"https://api.groq.com/openai/v1","default_model":"openai/gpt-oss-20b"}]',
+    }
+    monkeypatch.delenv("DEMO_TEAM_RPM", raising=False)
+    monkeypatch.delenv("DEMO_TEAM_BUDGET_INR", raising=False)
+    defaults = Settings(**base_env)
+    assert defaults.demo_team_rpm == 10
+    assert defaults.demo_team_budget_inr == 5.0
 
     class _MemPool:
         def __init__(self) -> None:
@@ -194,6 +204,9 @@ def test_seed_demo_team_is_idempotent() -> None:
                     return None
 
                 async def execute(self_inner, query: str, *args):
+                    if "UPDATE teams SET rpm = $1, budget_inr = $2 WHERE id = $3" in query:
+                        pool.teams[args[2]] = {"rpm": args[0], "budget_inr": args[1]}
+                        return "UPDATE 1"
                     if "INSERT INTO api_keys" in query:
                         pool.keys.setdefault(args[2], args[0])
                     return "INSERT 0 1"
@@ -203,10 +216,32 @@ def test_seed_demo_team_is_idempotent() -> None:
     async def _run() -> None:
         pool = _MemPool()
         fake_key = "tmt_demo_" + "A1B2C3D4E5"
-        tid1 = await seed_demo_team(pool, demo_api_key=fake_key, rpm=120, budget_inr=100.0)
-        tid2 = await seed_demo_team(pool, demo_api_key=fake_key, rpm=120, budget_inr=100.0)
+        monkeypatch.setenv("DEMO_TEAM_API_KEY", fake_key)
+
+        monkeypatch.setenv("DEMO_TEAM_RPM", "25")
+        monkeypatch.setenv("DEMO_TEAM_BUDGET_INR", "12.5")
+        s1 = Settings(**base_env)
+        tid1 = await seed_demo_team(
+            pool,
+            demo_api_key=s1.demo_team_api_key,
+            rpm=s1.demo_team_rpm,
+            budget_inr=s1.demo_team_budget_inr,
+        )
+        assert pool.teams[tid1] == {"rpm": 25, "budget_inr": 12.5}
+
+        monkeypatch.setenv("DEMO_TEAM_RPM", "10")
+        monkeypatch.setenv("DEMO_TEAM_BUDGET_INR", "5")
+        s2 = Settings(**base_env)
+        tid2 = await seed_demo_team(
+            pool,
+            demo_api_key=s2.demo_team_api_key,
+            rpm=s2.demo_team_rpm,
+            budget_inr=s2.demo_team_budget_inr,
+        )
         assert tid1 == tid2 == 1
         assert len(pool.teams) == 1
-        assert hash_api_key(fake_key) in pool.keys
+        assert len(pool.keys) == 1
+        assert pool.teams[1] == {"rpm": 10, "budget_inr": 5.0}
+        assert pool.keys == {hash_api_key(fake_key): 1}
 
     asyncio.run(_run())
