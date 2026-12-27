@@ -54,11 +54,11 @@ def quantize_usd(cost_usd: Decimal) -> Decimal:
     return cost_usd.quantize(_USD_QUANT, rounding=ROUND_HALF_UP)
 
 
-_GUARDRAIL_ROLES = frozenset({"user", "system", "developer"})
+_GUARDRAIL_ROLES = frozenset({"user", "system", "developer", "assistant", "tool"})
 
 
 def _extract_guardrail_texts(messages: Any) -> list[str]:
-    """Extract text content from user, system, and developer messages."""
+    """Extract text content from user, system, developer, assistant (incl. tool args), and tool messages."""
     if not isinstance(messages, list):
         return []
     texts: list[str] = []
@@ -74,6 +74,13 @@ def _extract_guardrail_texts(messages: Any) -> list[str]:
                     part_text = part.get("text")
                     if isinstance(part_text, str):
                         texts.append(part_text)
+        tool_calls = msg.get("tool_calls")
+        if msg.get("role") == "assistant" and isinstance(tool_calls, list):
+            for tc in tool_calls:
+                if isinstance(tc, dict):
+                    fn = tc.get("function")
+                    if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
+                        texts.append(fn["arguments"])
     return texts
 
 

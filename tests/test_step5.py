@@ -136,6 +136,60 @@ def test_blocked_topics_checks_system_and_developer_roles_unit():
     assert find_blocked_topic([{"role": "user", "content": "normal order inquiry"}], ["crypto"]) is None
 
 
+def test_blocked_topics_checks_tool_and_assistant_roles_unit():
+    assert (
+        find_blocked_topic(
+            [
+                {"role": "user", "content": "Summarize"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "get_news", "arguments": "{}"}}],
+                },
+                {"role": "tool", "tool_call_id": "c1", "content": "breaking crypto alert"},
+            ],
+            ["crypto"],
+        )
+        == "crypto"
+    )
+    assert (
+        find_blocked_topic(
+            [{"role": "assistant", "content": "Here is my crypto advice"}],
+            ["crypto"],
+        )
+        == "crypto"
+    )
+    assert (
+        find_blocked_topic(
+            [
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "c1",
+                            "type": "function",
+                            "function": {"name": "buy", "arguments": '{"asset":"crypto"}'},
+                        }
+                    ],
+                }
+            ],
+            ["crypto"],
+        )
+        == "crypto"
+    )
+    assert (
+        find_blocked_topic(
+            [
+                {"role": "assistant", "content": "Order TOM-1001 is delivered."},
+                {"role": "tool", "tool_call_id": "c1", "content": '{"status":"delivered"}'},
+            ],
+            ["crypto"],
+        )
+        is None
+    )
+
+
 @pytest.mark.skipif(os.getenv("TEST_HOOKS_DISABLED") == "1", reason="Requires EVAL_HOOKS_ENABLED=true")
 def test_json_schema_validation_repair_double_billing_and_blocked_system():
     tid, api_key = _create_team({"budget_inr": 100, "rpm": 60, "blocked_topics": ["forbidden_topic"]})
