@@ -393,7 +393,7 @@ class ResponseCache:
         embedder: EmbeddingProvider | None = None,
         ttl_seconds: int = 3600,
         similarity_threshold: float = 0.95,
-        embed_timeout_ms: int = 450,
+        embed_timeout_ms: int = 1000,
     ) -> None:
         self._db_pool = db_pool
         self._embedder = embedder or LocalHashEmbedder(dim=EXPECTED_EMBEDDING_DIM)

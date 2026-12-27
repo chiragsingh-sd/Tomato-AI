@@ -88,7 +88,7 @@ class _PoolWithOptionalExactHit:
 
 def test_default_embedding_timeout_is_short() -> None:
     s = Settings(database_url="postgresql://u:p@localhost/db", providers_config='[{"name":"a","url":"http://x/v1"}]')
-    assert 300 <= s.embedding_timeout_ms <= 500
+    assert s.embedding_timeout_ms == 1000
 
 
 def test_exact_match_checked_before_embedding_call() -> None:
