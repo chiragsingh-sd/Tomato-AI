@@ -7,7 +7,7 @@ Single-container deployment (`Dockerfile.render`) running **Caddy + Gateway (1 w
 - **Caddy** (`Caddyfile.render`, `admin off`) listens on `0.0.0.0:$PORT` and proxies:
   - `/v1/*` → `127.0.0.1:8000` (`gateway`, `--workers 1`, `flush_interval -1`)
   - `/api/*`, `/dashboard*`, `/admin*` → `127.0.0.1:8001` (`control-plane`, `--workers 1`)
-- **Control Plane** starts first, runs SQL migrations (`001`–`018` via `pg_advisory_xact_lock`) and seeds `provider_models`, then **Gateway**, **Trace Worker**, and **Caddy** start.
+- **Control Plane** starts first, runs SQL migrations (`001`–`021` via `pg_advisory_xact_lock`) and seeds `provider_models`, then **Gateway**, **Trace Worker**, and **Caddy** start.
 - **Fail-fast supervisor** (`render/supervisor.py`): if any of the 4 processes exits, the container terminates the remaining processes and exits `1` so Render restarts the service automatically.
 
 ## Step 1: Create Neon Postgres Database (`pgvector`)
