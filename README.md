@@ -6,7 +6,8 @@ Internal OpenAI-compatible LLM gateway shared by product teams, with Postgres (`
 
 - [Architecture](#architecture)
 - [Live Deployment (Render Single Container)](#live-deployment-render-single-container)
-- [Bonus Features: Live vs Local Only](#bonus-features-live-vs-local-only)
+- [Test Credentials](#test-credentials)
+- [Feature Status](#feature-status)
 - [Quickstart](#quickstart)
 - [Security Note: `EVAL_HOOKS_ENABLED`](#security-note-eval_hooks_enabled)
 - [Contract & Eval Hook `curl` Examples](#contract--eval-hook-curl-examples)
@@ -49,15 +50,32 @@ flowchart LR
   - `GET /mcp` → **Docker Compose only** (`404` on Render Free single container — run `mcp_server/` locally against Render as shown below).
 - **Topology on Render Free:** `Dockerfile.render` + `render/supervisor.py` run `control-plane` (`:8001`), `gateway` (`:8000`, 1 worker, `GATEWAY_INTERNAL_URL=http://127.0.0.1:8000`), `trace-worker`, and `caddy` (`$PORT`) backed by external Neon Postgres (`pgvector`) and Render Key Value (Redis).
 
-## Bonus Features: Live vs Local Only
+## Test Credentials
 
-| Feature | Where It Works | Status / Notes |
-| :--- | :--- | :--- |
-| **Hindi / Hinglish PII detection** (`shared/redaction.py`) | **Live + Local** | Devanagari digits masked live (`leaked_devanagari=False`); `N=25` benchmark `Precision=1.000`, `Recall=1.000`. |
-| **A/B routing** (`/api/admin/ab/*`) | **Live + Local** | Weighted split, feedback, and variant comparison verified live (under burst, free-tier upstream returned `503` on one probe). |
-| **Shadow traffic (G3)** (`/api/admin/shadow/*`) | **Live + Local** | Bounded `_SHADOW_SEMAPHORE=4`, primary response unaffected; shadow target can hit free-tier `429`/`503`. |
-| **Read-only MCP server** (`mcp_server/server.py`, official Python SDK) | **Local / Compose only** | `GET /mcp` returns `404` on Render Free single container; run locally via `--transport stdio` targeting Render's `/api/admin/*`. |
-| **Automated eval runner** (`evals/runner.py`) | **Live + Local** | Matrix jobs run on Render via `/api/admin/evals/*` and standalone CLI runs locally in mock/live modes. |
+**No real admin key or live provider secret is stored in this repository.**
+
+- **Admin key (`ADMIN_API_KEY`):** Held only in the deployment environment (Render / local `.env`); full read/write access to `/api/admin/*`, `/admin`, and `/dashboard`. Never committed or shared publicly.
+- **Read-only dashboard viewer key (`VIEWER_API_KEY`):** Set in the deployment environment (`VIEWER_API_KEY=` placeholder in [.env.example](.env.example)). Enter it in the `/dashboard` key box (or `X-Admin-Key` header) for read-only access to metrics, traces, top spend, cache stats, eval runs, prompts list, and provider health. Every write route (`POST`/`PUT`/`PATCH`/`DELETE`) and non-allowlisted admin route returns `403 viewer_read_only`.
+- **Demo evaluator team key (`DEMO_TEAM_API_KEY`):** Optional key set in the deployment environment (`DEMO_TEAM_API_KEY=` placeholder in [.env.example](.env.example)). On startup, `control-plane` idempotently seeds a demo team (`rpm=120`, `budget_inr=100.0`) bound to that key hash (never logs raw keys). Evaluators can also mint isolated `tmt_` keys anytime via `POST /api/eval/team`.
+
+## Feature Status
+
+| ID | Feature | Status | Where Verified | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| **M1** | OpenAI-compat gateway, SSE streaming, tool calls, per-team API keys | **Done** | **Live + Local** | `/v1/chat/completions`, `/v1/models`, Groq + Gemini, default `skip_thought_signature_validator` for Gemini, orphan `role:"tool"` `400`. |
+| **M2** | Routing policies (`cheapest`, `fastest`, `best_quality`), fallback, retries, CB, chaos header | **Done** | **Live + Local** | Per-`(provider, model)` CB + separate `429` cooldown, bounded wait + LRF probe → `503 providers_busy`, `X-Tomato-Chaos: fail-provider=<csv>`. |
+| **M3** | Per-team INR & token budgets, per-key RPM, usage accounting | **Done** | **Live + Local** | Atomic reserve/settle, Gemini thinking tokens billed as output, `429` + `X-Should-Retry: false`, `0` token/INR drift verified live. |
+| **M4** | Semantic cache (`pgvector`), threshold & TTL, team isolation, hit-rate metric | **Done** | **Live + Local** | Exact check before embedding, `gemini-embedding-001` (`768d`, `1000 ms` fail-open timeout), post-response `BackgroundTask` store, `HIT`/`HIT_SEMANTIC`/`MISS` verified live. Non-streaming only. |
+| **M5** | Guardrails: PII redaction, blocked topics, JSON-schema validation + 1 repair retry | **Done** | **Live + Local** | Pre-provider redaction across all roles + tool args; `blocked_topics` scans `user`/`system`/`developer`/`assistant`/`tool` (keyword-only, misses paraphrases); schema repair unit/mock proven. |
+| **M6** | Versioned prompt registry with variables, hot promote, matrix eval runs | **Done** | **Live + Local** | `v1`→`v2` hot promote live, `405` immutability, `400` missing var, 2×2 matrix runner retries `429`/`503` and excludes all-error cells from winners. |
+| **M7** | Async traces (Redis Streams → worker → PG) + observability dashboard (`1h` default) | **Done** | **Live + Local** | `p50`/`p95`, error rate, spend by team, `session_id` grouping, redacted previews on write & read, `VIEWER_API_KEY` read-only mode. |
+| **M8** | Refund-resolution reference agent (mock orders DB, gateway-only) | **Done** | **Live + Local** | Strict Pydantic `RefundDecision`, `TOM-1001`–`TOM-1005` reset/run API, `approve_refund` + `5/5` session traces verified live. |
+| **G1** | Admin UI for teams, keys, budgets, and routing policies | **Done** | **Live + Local** | Served at `/admin` (requires `X-Admin-Key`). |
+| **G2** | Load test: 50 concurrent streams, `< 50 ms` p95 overhead | **Partial (NOT MET)** | **Local only** | Measured at `GATEWAY_WORKERS=1`: `2375 ms` (1 team) / `1657 ms` (10 teams) due to DB pool/row-lock contention; uncontended live is `28–46 ms`. |
+| **G3** | Shadow traffic to candidate model + comparison report | **Done** | **Live + Local** | Non-stream only, bounded `_SHADOW_SEMAPHORE=4`, primary unaffected; shadow target can hit free-tier `429`/`503`. |
+| **Bonus 1** | Read-only MCP server (official Python SDK) | **Done** | **Local / Compose only** | `GET /mcp` returns `404` on Render Free single container; run locally via `--transport stdio` targeting Render `/api/admin/*`. |
+| **Bonus 2** | A/B routing with online metrics & feedback | **Done** | **Live + Local** | Weighted sticky split, `POST /v1/feedback`, comparison endpoint. |
+| **Bonus 3** | Hindi / Hinglish PII detection (Devanagari digits) | **Done** | **Live + Local** | Devanagari phone masked live; `N=25` benchmark `Precision=1.000`, `Recall=1.000`. |
 
 ## Quickstart
 
@@ -228,13 +246,14 @@ Measured locally in Docker Compose mock mode (**not** run against Render Free) w
 
 - **`< 50 ms` p95 overhead target under 50 concurrent streams:** **NOT MET** (`2375 ms` for 1 team, `1657 ms` for 10 teams).
 - **Cause:** Per-team Postgres `UPDATE teams` row-lock contention (`reserve` dominates and drops **−36.4% p95** across 10 teams) combined with single-worker (`GATEWAY_WORKERS=1`) `asyncpg` pool saturation (`max_size=10`, Render Free `4`) across sequential pre-flight DB round-trips (`auth`, eval cap, routing/A/B, estimate, reserve). No in-process auth cache was added because `gateway` and `control-plane` are separate processes (see [docs/DESIGN.md](docs/DESIGN.md#what-breaks-first-at-10x-load-test-finding)).
-- **Uncontended live Render overhead:** **`28–46 ms`** on non-cached / streaming calls (`auth ~5 ms`, `rl ~0.7 ms`, `redact ~0.02–0.23 ms`, `reserve ~9–10 ms`, `post ~21–23 ms`). Embedding lookups on cache misses are bounded to `EMBEDDING_TIMEOUT_MS=450` (fail-open to cache miss), exact-match DB lookup runs before any embedding call, and `cache.store` executes post-response via `BackgroundTask`.
+- **Uncontended live Render overhead:** **`28–46 ms`** on non-cached / streaming calls (`auth ~5–9 ms`, `rl ~0.6–0.9 ms`, `redact ~0.02–0.23 ms`, `reserve ~9–16 ms`, `post ~21–33 ms`).
+- **Cache miss-path embedding cost:** On a cold miss (after the exact-match SQL check misses), calling `gemini-embedding-001` adds **`~340–485 ms`** to the request (bounded by **`EMBEDDING_TIMEOUT_MS=1000`**, failing open to a cache miss on timeout/error). Exact hits bypass embedding completely, and `cache.store` executes post-response via `BackgroundTask`.
 
 ## Test Results
 
-- **Full local offline mock suite (`pytest -q -rs tests/` with `GATEWAY_WORKERS=1`):** **`165 passed, 1 transient ReadTimeout, 16 skipped`** on the full pass (`182` collected, interrupted by a 1h+ host sleep); re-running `tests/test_step2.py` immediately after passed **`4 passed, 1 skipped in 23.17s`** (**`166 / 166` runnable tests passing, `0` code failures**).
-  - **All 8 previously failing tests resolved:** fixed `/api/eval/providers/health/reset` to scan/delete per-`(provider, model)` `cb:*` and `rl:*` keys (`control_plane/app/main.py`) and updated 7 stale assertions (`test_contract_fixes.py:396`, `test_stage3.py:288`, `test_stage3.py:569`, `test_stage4.py:274`, `test_stage5a.py:159`, `test_stage5a.py:225`, `evals/datasets/stage6a_core.jsonl:6`).
-  - **New embedding hot-path tests:** `tests/test_cleanup_embed.py` (`4/4` passing: `450 ms` default timeout, exact-match checked before embedding, timeout + exception fail-open with mutation check, background `cache.store` post-response).
+- **Full local offline mock suite (`pytest -q -rs tests/` with `GATEWAY_WORKERS=1`):** **`168 passed, 0 failed, 16 skipped`** (`184` collected, `312.98s`).
+  - **All 8 hooks-disabled tests (`TEST_HOOKS_DISABLED=1`, run separately against `EVAL_HOOKS_ENABLED=false`, `TEST_EVAL_ROUTES_ENABLED=false`):** **`8 / 8 passed`** (`7 passed in 6.85s` + `test_step8.py::test_eval_metrics_overview_404_and_dashboard_works_when_hooks_disabled` verified separately).
+  - **New final checks:** `tests/test_final_viewer_demo.py` (`2/2` passing: `VIEWER_API_KEY` read-only with `POST` mutation check + idempotent `DEMO_TEAM_API_KEY` seeding) and `tests/test_cleanup_embed.py` (`4/4` passing: `1000 ms` embedding timeout, exact-match checked before embedding, timeout + exception fail-open with mutation check, background `cache.store` post-response).
   - **16 skipped tests (all expected by environment flags):**
     - **7 live LLM** (`tests/test_stage2b_live.py`): skipped unless `RUN_LIVE_LLM_TESTS=1` so offline CI never burns free-tier Groq/Gemini quota.
     - **8 hooks-disabled** (`TEST_HOOKS_DISABLED=1`: `test_stage1.py`, `test_stage4.py`, `test_stage5a.py`, `test_stage5b.py`, `test_stage6a.py`, `test_step2.py`, `test_step4.py`, `test_step8.py`): run separately against a stack booted with `EVAL_HOOKS_ENABLED=false` to verify test/eval routes return `404` while admin routes remain active.
@@ -248,6 +267,18 @@ Measured locally in Docker Compose mock mode (**not** run against Render Free) w
 - **Hindi/Hinglish PII detection (`shared/redaction.py`):** Regex + context-keyword based (`Precision=1.000`, `Recall=1.000` on the 25-sample labelled benchmark); unlabelled 10-digit numbers starting with `0–5`, unlabelled lowercase PANs, and spoken-word Hindi digits are intentionally skipped to avoid false positives.
 - **Cache & shadow traffic:** Non-streaming requests only (`stream=true` bypasses cache and does not trigger shadow calls). Semantic cosine threshold `0.95` can still match subtle polarity flips lacking numeric differences.
 - **Free-tier upstream quotas:** Groq/Gemini free-tier 429s can trigger `503 providers_busy` under bursty traffic; Render Free runs 1 gateway worker with ephemeral 25 MB Redis (Neon Postgres is durable).
+
+## AI Usage Log
+
+*(Template — fill in before final submission.)*
+
+### Tools Used
+
+### What AI Did
+
+### What I Did
+
+### Defects AI Introduced That I Caught
 
 ## Further Documentation
 
