@@ -1052,14 +1052,18 @@ def summarize_matrix_cells(
                     "cost_inr_delta": str(Decimal(str(c2["total_cost_inr"])) - Decimal(str(c1["total_cost_inr"]))),
                 }
 
-    best_acc = max(cells, key=lambda c: (float(c["accuracy"]), -Decimal(str(c["total_cost_inr"])))) if cells else None
-    lowest_cost = min(cells, key=lambda c: (Decimal(str(c["total_cost_inr"])), -float(c["accuracy"]))) if cells else None
-    timed_cells = [c for c in cells if c.get("p95_ms") is not None]
+    eligible_cells = [
+        c for c in cells if (max(0, int(c.get("passed", 0))) + max(0, int(c.get("failed", 0)))) > 0
+    ]
+    best_acc = max(eligible_cells, key=lambda c: (float(c["accuracy"]), -Decimal(str(c["total_cost_inr"])))) if eligible_cells else None
+    lowest_cost = min(eligible_cells, key=lambda c: (Decimal(str(c["total_cost_inr"])), -float(c["accuracy"]))) if eligible_cells else None
+    timed_cells = [c for c in eligible_cells if c.get("p95_ms") is not None]
     fastest_p95 = min(timed_cells, key=lambda c: (int(c["p95_ms"]), -float(c["accuracy"]))) if timed_cells else None
 
     def _brief(cell: dict[str, Any] | None) -> dict[str, Any] | None:
         if cell is None:
             return None
+        err_cnt = max(0, int(cell.get("errors", 0)))
         return {
             "prompt_version": int(cell["prompt_version"]),
             "model": cell["model"],
@@ -1067,7 +1071,20 @@ def summarize_matrix_cells(
             "p95_ms": cell["p95_ms"],
             "total_cost_inr": str(cell["total_cost_inr"]),
             "cost_per_1k_requests": cell.get("cost_per_1k_requests"),
+            "errors": err_cnt,
+            "has_errors": err_cnt > 0,
         }
+
+    cells_with_errors = [
+        {
+            "prompt_version": int(c["prompt_version"]),
+            "model": c["model"],
+            "errors": max(0, int(c.get("errors", 0))),
+            "total": max(0, int(c.get("total", 0))),
+        }
+        for c in cells
+        if max(0, int(c.get("errors", 0))) > 0
+    ]
 
     total_cases = sum(max(0, int(c.get("total", 0))) for c in cells)
     total_errors = sum(max(0, int(c.get("errors", 0))) for c in cells)
@@ -1086,7 +1103,20 @@ def summarize_matrix_cells(
         "best_accuracy": _brief(best_acc),
         "lowest_cost": _brief(lowest_cost),
         "fastest_p95": _brief(fastest_p95),
+        "cells_with_errors": cells_with_errors,
     }
+
+
+def _eval_retry_delay_s(resp: httpx.Response, attempt: int, base_backoff_s: float) -> float:
+    ra = resp.headers.get("retry-after")
+    if ra is not None:
+        try:
+            parsed = float(ra.strip())
+            if math.isfinite(parsed) and parsed > 0:
+                return min(5.0, max(0.05, parsed))
+        except ValueError:
+            pass
+    return min(5.0, base_backoff_s * (2**attempt))
 
 
 async def run_matrix_eval_async(
@@ -1101,6 +1131,8 @@ async def run_matrix_eval_async(
     timeout_s: float = 30.0,
     max_cells: int = 16,
     max_cases: int = 50,
+    max_transient_retries: int = 2,
+    retry_base_backoff_s: float = 0.5,
 ) -> dict[str, Any]:
     if not prompt_versions or not models:
         raise ValueError("prompt_versions and models must both be non-empty.")
@@ -1138,14 +1170,25 @@ async def run_matrix_eval_async(
                     case_cost = Decimal("0")
                     case_tokens = 0
                     try:
-                        resp = await client.post(
-                            f"{clean_base}/v1/chat/completions",
-                            headers={
-                                "Authorization": f"Bearer {api_key}",
-                                "X-Tomato-Cache-Control": "no-cache",
-                            },
-                            json=body,
-                        )
+                        resp = None
+                        attempts_used = 0
+                        for attempt in range(max(0, int(max_transient_retries)) + 1):
+                            attempts_used = attempt + 1
+                            resp = await client.post(
+                                f"{clean_base}/v1/chat/completions",
+                                headers={
+                                    "Authorization": f"Bearer {api_key}",
+                                    "X-Tomato-Cache-Control": "no-cache",
+                                },
+                                json=body,
+                            )
+                            if resp.status_code in (429, 503) and attempt < max(0, int(max_transient_retries)):
+                                import asyncio as _aio
+
+                                await _aio.sleep(_eval_retry_delay_s(resp, attempt, max(0.0, float(retry_base_backoff_s))))
+                                continue
+                            break
+                        assert resp is not None
                         latency_ms = int((time.monotonic() - t0) * 1000)
                         latencies.append(latency_ms)
                         trace_id = resp.headers.get("x-tomato-trace-id")
@@ -1157,6 +1200,7 @@ async def run_matrix_eval_async(
                                     "status": "error",
                                     "status_code": resp.status_code,
                                     "latency_ms": latency_ms,
+                                    "attempts": attempts_used,
                                     "trace_id": trace_id,
                                     "failures": [f"HTTP {resp.status_code}"],
                                 }
@@ -1199,6 +1243,7 @@ async def run_matrix_eval_async(
                                 "status": status,
                                 "status_code": 200,
                                 "latency_ms": latency_ms,
+                                "attempts": attempts_used,
                                 "trace_id": trace_id,
                                 "cost_inr": str(case_cost),
                                 "tokens": case_tokens,
@@ -1230,6 +1275,7 @@ async def run_matrix_eval_async(
                         "passed": passed,
                         "failed": failed,
                         "errors": errors,
+                        "has_errors": errors > 0,
                         "pass_rate": accuracy,
                         "accuracy": accuracy,
                         "p50_ms": percentile_nearest_rank(latencies, 50),

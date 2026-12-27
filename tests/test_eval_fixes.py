@@ -113,6 +113,80 @@ def test_cost_per_1k_requests_and_summary_aggregation() -> None:
 
     all_err_summary = runner.summarize_matrix_cells([cells[1]], [2], ["m1"])
     assert all_err_summary["cost_per_1k_requests"] is None
+    assert all_err_summary["best_accuracy"] is None
+    assert all_err_summary["lowest_cost"] is None
+    assert all_err_summary["fastest_p95"] is None
+    assert len(all_err_summary["cells_with_errors"]) == 1
+
+    # Partial-error cell vs all-error cell with lower p95/cost: all-error cell MUST be excluded!
+    mixed_cells = [
+        {**cells[0], "p95_ms": 500, "total_cost_inr": "0.010000"},
+        {**cells[1], "p95_ms": 100, "total_cost_inr": "0.000000"},
+    ]
+    mixed_summary = runner.summarize_matrix_cells(mixed_cells, [1, 2], ["m1"])
+    assert mixed_summary["fastest_p95"]["prompt_version"] == 1
+    assert mixed_summary["fastest_p95"]["has_errors"] is True
+    assert mixed_summary["lowest_cost"]["prompt_version"] == 1
+    assert mixed_summary["best_accuracy"]["prompt_version"] == 1
+    assert len(mixed_summary["cells_with_errors"]) == 2
+
+
+def test_matrix_eval_retries_429_and_503_with_backoff(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ds = tmp_path / "retry.jsonl"
+    ds.write_text(
+        json.dumps(
+            {
+                "case_id": "r1",
+                "variables": {"order_id": "ORD-1"},
+                "messages": [{"role": "user", "content": "Ack ORD-1"}],
+                "expect": {"non_empty": True, "contains_ci": ["ORD-1"]},
+            }
+        ),
+        encoding="utf-8",
+    )
+    seq = [
+        httpx.Response(429, headers={"Retry-After": "0.05"}, json={"error": {"code": "rate_limit"}}),
+        httpx.Response(503, json={"error": {"code": "providers_busy"}}),
+        httpx.Response(
+            200,
+            headers={"X-Tomato-Trace-Id": "tr-retry-ok"},
+            json={
+                "choices": [{"message": {"content": "ORD-1 ok"}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8},
+            },
+        ),
+    ]
+    calls = {"n": 0}
+
+    async def _handler(_request: httpx.Request) -> httpx.Response:
+        resp = seq[calls["n"]]
+        calls["n"] += 1
+        return resp
+
+    orig_async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        runner.httpx,
+        "AsyncClient",
+        lambda *a, **kw: orig_async_client(*a, transport=httpx.MockTransport(_handler), **kw),
+    )
+    report = asyncio.run(
+        runner.run_matrix_eval_async(
+            dataset_path=ds,
+            base_url="http://127.0.0.1:8000",
+            api_key="tmt_fake_key",
+            prompt_name="p",
+            prompt_versions=[1],
+            models=["m1"],
+            max_transient_retries=2,
+            retry_base_backoff_s=0.01,
+        )
+    )
+    assert calls["n"] == 3
+    cell = report["cells"][0]
+    assert cell["passed"] == 1
+    assert cell["errors"] == 0
+    assert cell["has_errors"] is False
+    assert cell["cases"][0]["attempts"] == 3
 
 
 def test_run_status_classification_all_and_partial_errors() -> None:
