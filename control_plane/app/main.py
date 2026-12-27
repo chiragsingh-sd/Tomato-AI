@@ -2325,9 +2325,17 @@ async def admin_top_spend_yesterday(request: Request):
 
 
 def _format_admin_trace_row(row) -> dict:
+    from shared.redaction import redact_text
+
     rc = row["redacted_counts"]
     if isinstance(rc, str):
         rc = json.loads(rc)
+    prompt_prev = row["prompt_preview"]
+    if isinstance(prompt_prev, str) and prompt_prev:
+        prompt_prev, _ = redact_text(prompt_prev)
+    resp_prev = row["response_preview"]
+    if isinstance(resp_prev, str) and resp_prev:
+        resp_prev, _ = redact_text(resp_prev)
     return {
         "trace_id": row["trace_id"],
         "session_id": row["session_id"],
@@ -2353,8 +2361,8 @@ def _format_admin_trace_row(row) -> dict:
         "billable_output_tokens": int(row["billable_output_tokens"]),
         "cost_inr": str(row["cost_inr"]),
         "error_code": row["error_code"],
-        "prompt_preview": row["prompt_preview"],
-        "response_preview": row["response_preview"],
+        "prompt_preview": prompt_prev,
+        "response_preview": resp_prev,
         "redacted_counts": rc if isinstance(rc, dict) else {},
         "created_at": row["created_at"].isoformat() if row["created_at"] else None,
     }

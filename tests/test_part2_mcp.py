@@ -44,6 +44,8 @@ def test_mcp_official_sdk_all_six_readonly_tools():
         ).splitlines()[0]
     )
     trace_id = f"mcp-trace-{uuid.uuid4().hex[:8]}"
+    seeded_phone = "9" + "87654" + "3210"
+    seeded_email = "mcp.preview" + "@example.com"
     try:
         _psql(
             f"""
@@ -56,7 +58,7 @@ def test_mcp_official_sdk_all_six_readonly_tools():
                 '{trace_id}', {tid}, 200, 'ok', 'auto', 'cheapest',
                 'mock-a', 'mock-a-cheap', 'MISS', false, 'mock-a:200', false,
                 42, 10, 20, 99.500000,
-                'RAW_SHOULD_NOT_APPEAR', 'RAW_RESP_SHOULD_NOT_APPEAR', '{{"phone": 1}}'::jsonb,
+                'Call {seeded_phone} please', 'Emailed {seeded_email} ok', '{{"phone": 1, "email": 1}}'::jsonb,
                 NOW() - INTERVAL '1 day'
             );
             """
@@ -102,9 +104,11 @@ def test_mcp_official_sdk_all_six_readonly_tools():
 
                     ex = await session.call_tool("explain_trace", {"trace_id": trace_id})
                     ex_text = ex.content[0].text
-                    assert "RAW_SHOULD_NOT_APPEAR" not in ex_text
-                    assert "RAW_RESP_SHOULD_NOT_APPEAR" not in ex_text
+                    assert seeded_phone not in ex_text
+                    assert seeded_email not in ex_text
                     ex_data = json.loads(ex_text)
+                    assert "[REDACTED_PHONE]" in ex_data["trace"]["prompt_preview"]
+                    assert "[REDACTED_EMAIL]" in ex_data["trace"]["response_preview"]
                     assert ex_data["trace"]["trace_id"] == trace_id
                     assert "provider=mock-a/mock-a-cheap" in ex_data["explanation"]
 
