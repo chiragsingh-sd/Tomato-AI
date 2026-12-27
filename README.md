@@ -6,6 +6,7 @@ Internal OpenAI-compatible LLM gateway shared by product teams, with Postgres (`
 
 - [Architecture](#architecture)
 - [Live Deployment (Render Single Container)](#live-deployment-render-single-container)
+- [Bonus Features: Live vs Local Only](#bonus-features-live-vs-local-only)
 - [Quickstart](#quickstart)
 - [Security Note: `EVAL_HOOKS_ENABLED`](#security-note-eval_hooks_enabled)
 - [Contract & Eval Hook `curl` Examples](#contract--eval-hook-curl-examples)
@@ -41,12 +42,22 @@ flowchart LR
 - **Live URL:** `https://tomato-ai-4mib.onrender.com`
   - `GET /` → `302` redirect to `/dashboard`
   - `GET /health` → gateway health + deployed `commit` SHA
-  - `GET /dashboard` → Observability Dashboard (requires `X-Admin-Key` for `/api/admin/*`)
+  - `GET /dashboard` → Observability Dashboard (default window: **last 1 hour**; requires `X-Admin-Key` for `/api/admin/*`)
   - `GET /admin` → Admin UI for teams, keys, budgets, and routing policies (requires `X-Admin-Key`)
   - `POST /v1/chat/completions` → OpenAI-compatible gateway (`Authorization: Bearer tmt_...`)
   - `POST /api/eval/team`, `GET /api/eval/providers` → public eval hooks (`EVAL_HOOKS_ENABLED=true`, `TEST_EVAL_ROUTES_ENABLED=false`)
   - `GET /mcp` → **Docker Compose only** (`404` on Render Free single container — run `mcp_server/` locally against Render as shown below).
 - **Topology on Render Free:** `Dockerfile.render` + `render/supervisor.py` run `control-plane` (`:8001`), `gateway` (`:8000`, 1 worker, `GATEWAY_INTERNAL_URL=http://127.0.0.1:8000`), `trace-worker`, and `caddy` (`$PORT`) backed by external Neon Postgres (`pgvector`) and Render Key Value (Redis).
+
+## Bonus Features: Live vs Local Only
+
+| Feature | Where It Works | Status / Notes |
+| :--- | :--- | :--- |
+| **Hindi / Hinglish PII detection** (`shared/redaction.py`) | **Live + Local** | Devanagari digits masked live (`leaked_devanagari=False`); `N=25` benchmark `Precision=1.000`, `Recall=1.000`. |
+| **A/B routing** (`/api/admin/ab/*`) | **Live + Local** | Weighted split, feedback, and variant comparison verified live (under burst, free-tier upstream returned `503` on one probe). |
+| **Shadow traffic (G3)** (`/api/admin/shadow/*`) | **Live + Local** | Bounded `_SHADOW_SEMAPHORE=4`, primary response unaffected; shadow target can hit free-tier `429`/`503`. |
+| **Read-only MCP server** (`mcp_server/server.py`, official Python SDK) | **Local / Compose only** | `GET /mcp` returns `404` on Render Free single container; run locally via `--transport stdio` targeting Render's `/api/admin/*`. |
+| **Automated eval runner** (`evals/runner.py`) | **Live + Local** | Matrix jobs run on Render via `/api/admin/evals/*` and standalone CLI runs locally in mock/live modes. |
 
 ## Quickstart
 
@@ -215,12 +226,19 @@ Measured locally in Docker Compose mock mode (**not** run against Render Free) w
 | **1 team** (`--num-teams 1`) | `0.0` | `23.47 req/s` | `1779.40 / 3196.88 / 3792.97` | `1399.19 / 2775.05 / 3156.56` | `1104.0 / 2375.0 / 2567.0` | `reserve`: `392.51 / 1378.05`, `auth`: `162.23 / 649.68`, `rl`: `14.66 / 37.31`, `redact`: `0.05 / 0.09` |
 | **10 teams** (`--num-teams 10`) | `0.0` | `31.50 req/s` | `1435.62 / 2006.00 / 2237.79` | `1043.15 / 1755.22 / 2053.68` | `857.0 / 1657.0 / 1878.0` | `reserve`: `271.97 / 876.78`, `auth`: `44.29 / 546.65`, `rl`: `7.04 / 25.26`, `redact`: `0.04 / 0.06` |
 
+- **`< 50 ms` p95 overhead target under 50 concurrent streams:** **NOT MET** (`2375 ms` for 1 team, `1657 ms` for 10 teams).
+- **Cause:** Per-team Postgres `UPDATE teams` row-lock contention (`reserve` dominates and drops **−36.4% p95** across 10 teams) combined with single-worker (`GATEWAY_WORKERS=1`) `asyncpg` pool saturation (`max_size=10`, Render Free `4`) across sequential pre-flight DB round-trips (`auth`, eval cap, routing/A/B, estimate, reserve). No in-process auth cache was added because `gateway` and `control-plane` are separate processes (see [docs/DESIGN.md](docs/DESIGN.md#what-breaks-first-at-10x-load-test-finding)).
+- **Uncontended live Render overhead:** **`28–46 ms`** on non-cached / streaming calls (`auth ~5 ms`, `rl ~0.7 ms`, `redact ~0.02–0.23 ms`, `reserve ~9–10 ms`, `post ~21–23 ms`). Embedding lookups on cache misses are bounded to `EMBEDDING_TIMEOUT_MS=450` (fail-open to cache miss), exact-match DB lookup runs before any embedding call, and `cache.store` executes post-response via `BackgroundTask`.
+
 ## Test Results
 
-- **Full local offline mock suite (`pytest -q -rs tests/` with `GATEWAY_WORKERS=1`, post-Fix 4b):** **`154 passed, 8 failed, 16 skipped`** (178 collected).
-  - **All new pre-submission tests pass:** `tests/test_fix1_cache.py` (3/3), `tests/test_fix2_gemini_tools.py` (1/1), `tests/test_eval_fixes.py` (7/7), `tests/test_step7.py` (2/2), `tests/test_part2_mcp.py` (2/2), `tests/test_step5.py` blocked-topics unit tests (2/2), and `tests/test_part2_hindi_pii.py` benchmark (`N=25`, `TP=15 FP=0 FN=0 TN=10`, `Precision=1.000 Recall=1.000`).
-  - **16 skipped (expected by env flags):** 7 live LLM (`RUN_LIVE_LLM_TESTS=1`), 8 `EVAL_HOOKS_ENABLED=false` (`TEST_HOOKS_DISABLED=1`), 1 Render container (`RENDER_TEST_URL`).
-  - **8 pre-existing test-expectation drifts (not caused by Fixes 1–6):** `test_contract_fixes.py:396`, `test_stage3.py:362`, `test_stage3.py:569` (assert `closed` after 1 half-open probe success while `CB_HALF_OPEN_SUCCESS_THRESHOLD=2`); `test_stage3.py:259` (`mock-a` trip count delta `1 != 4`); `test_stage4.py:274` (thinking token double-addition assertion vs normalized `completion_tokens`); `test_stage5a.py:159` (`x_tomato.cache` `HIT` vs `MISS` dict equality) & `:225`; `test_stage6a.py:304` (`fallback_on_503` expects `x-tomato-cache: MISS` while `X-Mock-Fail-Map` returns `BYPASS`).
+- **Full local offline mock suite (`pytest -q -rs tests/` with `GATEWAY_WORKERS=1`):** **`165 passed, 1 transient ReadTimeout, 16 skipped`** on the full pass (`182` collected, interrupted by a 1h+ host sleep); re-running `tests/test_step2.py` immediately after passed **`4 passed, 1 skipped in 23.17s`** (**`166 / 166` runnable tests passing, `0` code failures**).
+  - **All 8 previously failing tests resolved:** fixed `/api/eval/providers/health/reset` to scan/delete per-`(provider, model)` `cb:*` and `rl:*` keys (`control_plane/app/main.py`) and updated 7 stale assertions (`test_contract_fixes.py:396`, `test_stage3.py:288`, `test_stage3.py:569`, `test_stage4.py:274`, `test_stage5a.py:159`, `test_stage5a.py:225`, `evals/datasets/stage6a_core.jsonl:6`).
+  - **New embedding hot-path tests:** `tests/test_cleanup_embed.py` (`4/4` passing: `450 ms` default timeout, exact-match checked before embedding, timeout + exception fail-open with mutation check, background `cache.store` post-response).
+  - **16 skipped tests (all expected by environment flags):**
+    - **7 live LLM** (`tests/test_stage2b_live.py`): skipped unless `RUN_LIVE_LLM_TESTS=1` so offline CI never burns free-tier Groq/Gemini quota.
+    - **8 hooks-disabled** (`TEST_HOOKS_DISABLED=1`: `test_stage1.py`, `test_stage4.py`, `test_stage5a.py`, `test_stage5b.py`, `test_stage6a.py`, `test_step2.py`, `test_step4.py`, `test_step8.py`): run separately against a stack booted with `EVAL_HOOKS_ENABLED=false` to verify test/eval routes return `404` while admin routes remain active.
+    - **1 Render container smoke** (`tests/test_render_container.py`): skipped unless `RENDER_TEST_URL` points to a running single-container `Dockerfile.render` instance.
 
 ## Honest Limitations
 
