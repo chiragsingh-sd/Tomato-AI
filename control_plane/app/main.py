@@ -107,20 +107,80 @@ def _require_test_eval_routes(request: Request) -> None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
 
 
-def _require_admin_auth(request: Request) -> JSONResponse | None:
-    configured = request.app.state.settings.admin_api_key.strip()
-    if not configured:
+def _require_admin_auth(request: Request, *, allow_viewer: bool = False) -> JSONResponse | None:
+    admin_cfg = request.app.state.settings.admin_api_key.strip()
+    viewer_cfg = getattr(request.app.state.settings, "viewer_api_key", "").strip()
+    if not admin_cfg and not viewer_cfg:
         return JSONResponse(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             content={"detail": "Admin API is disabled.", "code": "admin_api_disabled"},
         )
     provided = (request.headers.get("x-admin-key") or "").strip()
-    if not provided or not hmac.compare_digest(provided, configured):
+    if not provided:
         return JSONResponse(
             status_code=status.HTTP_401_UNAUTHORIZED,
             content={"detail": "Missing or invalid X-Admin-Key.", "code": "invalid_admin_key"},
         )
-    return None
+    if admin_cfg and hmac.compare_digest(provided, admin_cfg):
+        return None
+    if viewer_cfg and hmac.compare_digest(provided, viewer_cfg):
+        if allow_viewer and request.method == "GET":
+            return None
+        return JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content={"detail": "Viewer key is read-only.", "code": "viewer_read_only"},
+        )
+    return JSONResponse(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        content={"detail": "Missing or invalid X-Admin-Key.", "code": "invalid_admin_key"},
+    )
+
+
+async def seed_demo_team(
+    db_pool,
+    *,
+    demo_api_key: str,
+    rpm: int = 120,
+    budget_inr: float = 100.0,
+) -> int | None:
+    """Idempotently seed a demo evaluator team from DEMO_TEAM_API_KEY env var (never logs the key)."""
+    clean_key = (demo_api_key or "").strip()
+    if not clean_key:
+        return None
+    from shared.keys import hash_api_key
+
+    key_hash = hash_api_key(clean_key)
+    key_prefix = clean_key[:8]
+    async with db_pool.acquire() as conn:
+        existing_tid = await conn.fetchval(
+            "SELECT team_id FROM api_keys WHERE key_hash = $1 AND revoked_at IS NULL",
+            key_hash,
+        )
+        if existing_tid is not None:
+            logger.info("demo_team already seeded team_id=%s", existing_tid)
+            return int(existing_tid)
+        async with conn.transaction():
+            tid = await conn.fetchval(
+                """
+                INSERT INTO teams (rpm, budget_inr, is_eval, blocked_topics, routing_policy)
+                VALUES ($1, $2, false, '{}', 'default')
+                RETURNING id
+                """,
+                int(rpm),
+                float(budget_inr),
+            )
+            await conn.execute(
+                """
+                INSERT INTO api_keys (team_id, key_prefix, key_hash, label)
+                VALUES ($1, $2, $3, 'demo-evaluator')
+                ON CONFLICT (key_hash) DO NOTHING
+                """,
+                int(tid),
+                key_prefix,
+                key_hash,
+            )
+        logger.info("demo_team seeded team_id=%s rpm=%s budget_inr=%s", tid, rpm, budget_inr)
+        return int(tid)
 
 
 @asynccontextmanager
@@ -133,6 +193,12 @@ async def lifespan(app: FastAPI):
     applied = await run_migrations(app.state.db_pool, settings.migrations_dir)
     app.state.eval_tasks = set()
     seeded = await seed_provider_models(app.state.db_pool, providers=app.state.providers)
+    await seed_demo_team(
+        app.state.db_pool,
+        demo_api_key=settings.demo_team_api_key,
+        rpm=settings.demo_team_rpm,
+        budget_inr=settings.demo_team_budget_inr,
+    )
     logger.info(
         "control_plane started eval_hooks_enabled=%s providers=%s migrations_applied=%s models_seeded=%s",
         settings.eval_hooks_enabled,
@@ -700,7 +766,7 @@ async def get_admin_cache_stats(
     team_id: int | None = None,
     window_hours: int = 24,
 ):
-    auth_err = _require_admin_auth(request)
+    auth_err = _require_admin_auth(request, allow_viewer=True)
     if auth_err is not None:
         return auth_err
     async with request.app.state.db_pool.acquire() as conn:
@@ -984,7 +1050,7 @@ async def _promote_prompt_impl(request: Request, name: str) -> JSONResponse:
 
 @app.get("/api/admin/prompts")
 async def admin_list_prompts(request: Request):
-    auth_err = _require_admin_auth(request)
+    auth_err = _require_admin_auth(request, allow_viewer=True)
     if auth_err is not None:
         return auth_err
     return await _list_prompts_impl(request)
@@ -1000,7 +1066,7 @@ async def admin_create_prompt(request: Request):
 
 @app.get("/api/admin/prompts/{name}")
 async def admin_get_prompt(request: Request, name: str):
-    auth_err = _require_admin_auth(request)
+    auth_err = _require_admin_auth(request, allow_viewer=True)
     if auth_err is not None:
         return auth_err
     return await _get_prompt_impl(request, name)
@@ -1366,7 +1432,7 @@ async def admin_create_eval_run(request: Request):
 
 @app.get("/api/admin/evals/runs")
 async def admin_list_eval_runs(request: Request, limit: int = 25):
-    auth_err = _require_admin_auth(request)
+    auth_err = _require_admin_auth(request, allow_viewer=True)
     if auth_err is not None:
         return auth_err
     return await _list_eval_runs_impl(request, limit=limit)
@@ -1374,7 +1440,7 @@ async def admin_list_eval_runs(request: Request, limit: int = 25):
 
 @app.get("/api/admin/evals/runs/{run_id}")
 async def admin_get_eval_run(request: Request, run_id: str):
-    auth_err = _require_admin_auth(request)
+    auth_err = _require_admin_auth(request, allow_viewer=True)
     if auth_err is not None:
         return auth_err
     return await _get_eval_run_impl(request, run_id)
@@ -2277,7 +2343,7 @@ async def admin_metrics_overview(
     team_id: int | None = None,
     window_hours: int = 24,
 ):
-    auth_err = _require_admin_auth(request)
+    auth_err = _require_admin_auth(request, allow_viewer=True)
     if auth_err is not None:
         return auth_err
     async with request.app.state.db_pool.acquire() as conn:
@@ -2286,7 +2352,7 @@ async def admin_metrics_overview(
 
 @app.get("/api/admin/teams/top-spend-yesterday")
 async def admin_top_spend_yesterday(request: Request):
-    auth_err = _require_admin_auth(request)
+    auth_err = _require_admin_auth(request, allow_viewer=True)
     if auth_err is not None:
         return auth_err
     async with request.app.state.db_pool.acquire() as conn:
@@ -2396,7 +2462,7 @@ async def admin_list_traces(
     prompt_version: int | None = None,
     since_hours: int | None = None,
 ):
-    auth_err = _require_admin_auth(request)
+    auth_err = _require_admin_auth(request, allow_viewer=True)
     if auth_err is not None:
         return auth_err
 
@@ -2472,7 +2538,7 @@ async def admin_list_traces(
 
 @app.get("/api/admin/traces/{trace_id}")
 async def admin_explain_trace(request: Request, trace_id: str):
-    auth_err = _require_admin_auth(request)
+    auth_err = _require_admin_auth(request, allow_viewer=True)
     if auth_err is not None:
         return auth_err
     async with request.app.state.db_pool.acquire() as conn:
@@ -2874,7 +2940,7 @@ async def _providers_health_payload(request: Request) -> dict[str, dict]:
 
 @app.get("/api/admin/providers/health")
 async def admin_providers_health(request: Request):
-    auth_err = _require_admin_auth(request)
+    auth_err = _require_admin_auth(request, allow_viewer=True)
     if auth_err is not None:
         return auth_err
     return JSONResponse(content=await _providers_health_payload(request))

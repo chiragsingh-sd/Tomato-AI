@@ -12,6 +12,10 @@ class Settings(BaseSettings):
     eval_hooks_enabled: bool = False
     test_eval_routes_enabled: bool = False
     admin_api_key: str = ""
+    viewer_api_key: str = ""
+    demo_team_api_key: str = ""
+    demo_team_rpm: int = 120
+    demo_team_budget_inr: float = 100.0
     eval_team_default_rpm: int = Field(
         default=120,
         validation_alias=AliasChoices("EVAL_DEFAULT_RPM", "EVAL_TEAM_DEFAULT_RPM"),

@@ -196,7 +196,7 @@
       <span class="badge">Observability</span>
     </div>
     <div class="controls">
-      <input id="adminKeyInput" type="password" placeholder="X-Admin-Key (session only)" autocomplete="off">
+      <input id="adminKeyInput" type="password" placeholder="Admin or Viewer Key (session only)" autocomplete="off">
       <select id="windowSelect" aria-label="Time window">
         <option value="1" selected>Last 1h</option>
         <option value="24">Last 24h</option>
@@ -210,7 +210,7 @@
   </header>
 
   <main>
-    <div id="statusBanner" class="banner">Enter your X-Admin-Key above to load live metrics. Keys are stored only in browser sessionStorage.</div>
+    <div id="statusBanner" class="banner">Enter your Admin Key or read-only Viewer Key above to load live metrics. Keys are stored only in browser sessionStorage.</div>
 
     <div class="kpi-grid" id="kpiGrid"></div>
 
@@ -507,7 +507,7 @@
       async function loadAll() {
         const key = (keyInput.value || sessionStorage.getItem(STORAGE_KEY) || "").trim();
         if (!key) {
-          setBanner("Please enter X-Admin-Key to load dashboard metrics.", true);
+          setBanner("Please enter an Admin or Viewer key to load dashboard metrics.", true);
           return;
         }
         sessionStorage.setItem(STORAGE_KEY, key);
@@ -523,7 +523,7 @@
             fetch("/api/admin/evals/runs?limit=15", { headers: headers }),
           ]);
           if (!mResp.ok) {
-            setBanner("Metrics request failed (HTTP " + String(mResp.status) + "). Check X-Admin-Key.", true);
+            setBanner("Metrics request failed (HTTP " + String(mResp.status) + "). Check Admin/Viewer key.", true);
             return;
           }
           const mData = await mResp.json();
