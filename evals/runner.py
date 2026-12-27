@@ -1052,9 +1052,14 @@ def summarize_matrix_cells(
                     "cost_inr_delta": str(Decimal(str(c2["total_cost_inr"])) - Decimal(str(c1["total_cost_inr"]))),
                 }
 
-    eligible_cells = [
-        c for c in cells if (max(0, int(c.get("passed", 0))) + max(0, int(c.get("failed", 0)))) > 0
-    ]
+    def _has_non_error_cases(c: dict[str, Any]) -> bool:
+        if "passed" in c or "failed" in c:
+            return (max(0, int(c.get("passed", 0))) + max(0, int(c.get("failed", 0)))) > 0
+        if "total" in c or "errors" in c:
+            return (max(0, int(c.get("total", 0))) - max(0, int(c.get("errors", 0)))) > 0
+        return float(c.get("accuracy", 0.0)) > 0.0
+
+    eligible_cells = [c for c in cells if _has_non_error_cases(c)]
     best_acc = max(eligible_cells, key=lambda c: (float(c["accuracy"]), -Decimal(str(c["total_cost_inr"])))) if eligible_cells else None
     lowest_cost = min(eligible_cells, key=lambda c: (Decimal(str(c["total_cost_inr"])), -float(c["accuracy"]))) if eligible_cells else None
     timed_cells = [c for c in eligible_cells if c.get("p95_ms") is not None]
