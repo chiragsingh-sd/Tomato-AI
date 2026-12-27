@@ -1,5 +1,6 @@
 <!DOCTYPE html>
 <html lang="en">
+
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -17,7 +18,11 @@
       --warn: #f59e0b;
       --info: #38bdf8;
     }
-    * { box-sizing: border-box; }
+
+    * {
+      box-sizing: border-box;
+    }
+
     body {
       margin: 0;
       font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
@@ -26,6 +31,7 @@
       font-size: 14px;
       line-height: 1.45;
     }
+
     header {
       display: flex;
       flex-wrap: wrap;
@@ -36,6 +42,7 @@
       background: var(--panel);
       border-bottom: 1px solid var(--border);
     }
+
     .brand {
       display: flex;
       align-items: center;
@@ -44,6 +51,7 @@
       font-size: 16px;
       letter-spacing: -0.01em;
     }
+
     .dot {
       width: 10px;
       height: 10px;
@@ -51,13 +59,17 @@
       background: var(--accent);
       display: inline-block;
     }
+
     .controls {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
       gap: 8px;
     }
-    input, select, button {
+
+    input,
+    select,
+    button {
       background: var(--panel-alt);
       color: var(--text);
       border: 1px solid var(--border);
@@ -65,15 +77,18 @@
       padding: 6px 10px;
       font-size: 13px;
     }
+
     button {
       cursor: pointer;
       font-weight: 600;
     }
+
     button.primary {
       background: var(--accent);
       border-color: var(--accent);
       color: #fff;
     }
+
     main {
       max-width: 1360px;
       margin: 0 auto;
@@ -82,6 +97,7 @@
       flex-direction: column;
       gap: 20px;
     }
+
     .banner {
       padding: 10px 14px;
       border-radius: 8px;
@@ -90,22 +106,26 @@
       color: var(--muted);
       font-size: 13px;
     }
+
     .banner.error {
       border-color: #7f1d1d;
       background: #2a1215;
       color: #fca5a5;
     }
+
     .kpi-grid {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
       gap: 12px;
     }
+
     .kpi {
       background: var(--panel);
       border: 1px solid var(--border);
       border-radius: 10px;
       padding: 14px 16px;
     }
+
     .kpi-label {
       font-size: 11px;
       text-transform: uppercase;
@@ -113,28 +133,33 @@
       color: var(--muted);
       margin-bottom: 6px;
     }
+
     .kpi-value {
       font-size: 22px;
       font-weight: 700;
       font-variant-numeric: tabular-nums;
     }
+
     .kpi-sub {
       font-size: 11px;
       color: var(--muted);
       margin-top: 4px;
       font-variant-numeric: tabular-nums;
     }
+
     .grid-2 {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(460px, 1fr));
       gap: 16px;
     }
+
     section.card {
       background: var(--panel);
       border: 1px solid var(--border);
       border-radius: 10px;
       overflow: hidden;
     }
+
     .card-head {
       padding: 12px 16px;
       border-bottom: 1px solid var(--border);
@@ -143,21 +168,26 @@
       align-items: center;
       font-weight: 600;
     }
+
     .table-wrap {
       overflow-x: auto;
     }
+
     table {
       width: 100%;
       border-collapse: collapse;
       font-size: 12.5px;
       font-variant-numeric: tabular-nums;
     }
-    th, td {
+
+    th,
+    td {
       padding: 8px 12px;
       text-align: left;
       border-bottom: 1px solid var(--border);
       white-space: nowrap;
     }
+
     th {
       color: var(--muted);
       font-weight: 600;
@@ -166,7 +196,11 @@
       letter-spacing: 0.04em;
       background: var(--panel-alt);
     }
-    tr:last-child td { border-bottom: none; }
+
+    tr:last-child td {
+      border-bottom: none;
+    }
+
     .badge {
       display: inline-block;
       padding: 2px 7px;
@@ -176,18 +210,39 @@
       background: var(--panel-alt);
       border: 1px solid var(--border);
     }
-    .badge.ok { color: var(--ok); border-color: #14532d; }
-    .badge.err { color: #f87171; border-color: #7f1d1d; }
-    .badge.warn { color: var(--warn); border-color: #78350f; }
+
+    .badge.ok {
+      color: var(--ok);
+      border-color: #14532d;
+    }
+
+    .badge.err {
+      color: #f87171;
+      border-color: #7f1d1d;
+    }
+
+    .badge.warn {
+      color: var(--warn);
+      border-color: #78350f;
+    }
+
     .empty {
       padding: 16px;
       color: var(--muted);
       font-size: 13px;
     }
-    .hidden { display: none; }
-    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; }
+
+    .hidden {
+      display: none;
+    }
+
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11.5px;
+    }
   </style>
 </head>
+
 <body>
   <header>
     <div class="brand">
@@ -210,7 +265,8 @@
   </header>
 
   <main>
-    <div id="statusBanner" class="banner">Enter your Admin Key or read-only Viewer Key above to load live metrics. Keys are stored only in browser sessionStorage.</div>
+    <div id="statusBanner" class="banner">Enter your Admin Key or read-only Viewer Key above to load live metrics. Keys
+      are stored only in browser sessionStorage.</div>
 
     <div class="kpi-grid" id="kpiGrid"></div>
 
@@ -551,4 +607,5 @@
     })();
   </script>
 </body>
+
 </html>

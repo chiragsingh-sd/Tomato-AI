@@ -52,11 +52,25 @@ flowchart LR
 
 ## Test Credentials
 
-**No real admin key or live provider secret is stored in this repository.**
+These credentials are for evaluation only and will be revoked after judging. They are intentionally low-privilege: the demo key is rate-limited and budget-capped, and the viewer key is read-only. No admin key or provider secret is stored in this repository.
 
-- **Admin key (`ADMIN_API_KEY`):** Held only in the deployment environment (Render / local `.env`); full read/write access to `/api/admin/*`, `/admin`, and `/dashboard`. Never committed or shared publicly.
-- **Read-only dashboard viewer key (`VIEWER_API_KEY`):** Set in the deployment environment (`VIEWER_API_KEY=` placeholder in [.env.example](.env.example)). Enter it in the `/dashboard` key box (or `X-Admin-Key` header) for read-only access to metrics, traces, top spend, cache stats, eval runs, prompts list, and provider health. Every write route (`POST`/`PUT`/`PATCH`/`DELETE`) and non-allowlisted admin route returns `403 viewer_read_only`.
-- **Demo evaluator team key (`DEMO_TEAM_API_KEY`):** Optional key set in the deployment environment (`DEMO_TEAM_API_KEY=` placeholder in [.env.example](.env.example)). On startup, `control-plane` idempotently seeds a demo team (`rpm=120`, `budget_inr=100.0`) bound to that key hash (never logs raw keys). Evaluators can also mint isolated `tmt_` keys anytime via `POST /api/eval/team`.
+| Purpose | Value |
+|---|---|
+| Gateway base URL | `https://tomato-ai-4mib.onrender.com/v1` |
+| Demo API key (10 requests/min, ₹5 budget) | `tmt_YbyvIwfEkKa20GHJpf8BPNPphWPLbNk4SEe0tvfkwdg` |
+| Dashboard viewer key (read-only) | `view_YbyvIwfEkKa20GHJpf8BPNPphWPLbNk4SEe0tvfkwdg` |
+| Dashboard | https://tomato-ai-4mib.onrender.com/dashboard |
+
+### How to use them
+
+- **Gateway:** send `Authorization: Bearer <demo key>` to `POST /v1/chat/completions`. Any model name works (`"model": "auto"` routes by the team's policy).
+- **Dashboard:** open `/dashboard` and paste the viewer key into the key box (or send it as an `X-Admin-Key` header). It can read metrics, traces, spend by team, cache stats, eval runs, prompts and provider health. Every write route and every non-dashboard admin route returns `403 viewer_read_only`.
+- **Your own team:** if you prefer an isolated team, `POST /api/eval/team` (with optional `rpm`, `budget_inr`, `blocked_topics`) returns a fresh `tmt_` API key.
+
+### How the keys are provisioned
+
+On startup, the control plane creates (or updates) a demo team bound to the hash of `DEMO_TEAM_API_KEY`. It sets `rpm` and `budget_inr` from `DEMO_TEAM_RPM` and `DEMO_TEAM_BUDGET_INR`, never logs the raw key and never creates duplicates. `VIEWER_API_KEY` is read from the environment. The admin key (`ADMIN_API_KEY`) is held only in the deployment environment and is never committed.
+
 
 ## Feature Status
 
@@ -270,15 +284,34 @@ Measured locally in Docker Compose mock mode (**not** run against Render Free) w
 
 ## AI Usage Log
 
-*(Template — fill in before final submission.)*
-
 ### Tools Used
+
+-Gemini(chat)- Used for architecture planning, compliance audits, debugging , scoping task prompts,
+reviewing live verificiation results.
+-Gemini Helium coding agent over Antigravity IDE- Reading the repo, drafting the code/migration/tests,running local docker compose and pytest checks, executing live verification scripts.
 
 ### What AI Did
 
+-Iterated along core services like FastAPI gateway, control plane, trace worker, shared redaction/pricing helpers, SQL migrations,executing live verification scripts, and updating documentation.
+-Implemented multi-provider routing (Groq/Gemini), retries/fallback, Redis circuit breakers, RPM and INR budget enforcement, pgvector semantic caching, English + Hindi/Devanagari PII redaction, prompt registry + eval runner, A/B routing, shadow traffic, and the M8 refund-resolution agent
+-Generated unit and Compose integration tests, added `--num-teams` to `scripts/load_test.py`, drafted `Caddyfile.render` / `Dockerfile.render` / `render/supervisor.py`, and synced `README.md` and `ARCHITECTURE.md`.
+
+
 ### What I Did
 
+-Defined requirements, architectural constraints, and stage-by-stage scope—keeping the optional MCP server scoped to local deployment to respect free-tier limits, enforcing refund business rules inside database transactions rather than trusting model output, and keeping public evaluation access capped by a strict daily budget.
+-Handled manual checks and live operations directly—confirming the GitHub repository was public and created on time, verifying live health checks and root redirects in an incognito window, setting up uptime monitoring, clearing an exposed configuration value, and rotating the live admin credential on Render.
+-Enforced honest reporting instead of masking misses—keeping the real load-test gap above the under-50 ms p95 target, highlighting single-team versus multi-team database contention, and clearly separating live-deployed features from local-only ones.
+-Directed targeted fixes whenever audits or live checks surfaced bugs, requiring regression tests and live verification before accepting changes.
+
 ### Defects AI Introduced That I Caught
+
+-Silent trace drops after adding session tracking: Adding a session identifier shifted the database parameter positions in the trace worker, leaving a JSON type cast on the wrong column (the response preview instead of the redaction counts). Four out of five non-JSON turns during a live refund-agent run failed to insert and were silently dropped. Caught it during live session-trace verification, fixed the cast alignment, and added a regression test so all five turns linked cleanly.
+-Pre-staged secret swept into a commit: A real admin key sitting pre-staged in the example environment template was swept in and pushed during an automated commit. Caught it immediately, cleared the template value, rotated the live admin key on Render (confirming the old key returned 401), and scrubbed the secret across the full Git history so zero hits remained.
+-Duplicate routes and broken root redirect: Duplicate proxy blocks left the root URL returning an empty 200 response instead of redirecting to the dashboard, and seven A/B and shadow routing endpoints were registered twice verbatim in the control plane (63 registrations for 56 unique endpoints). Caught both during route and proxy audits, deduplicated them, and validated the cleaned proxy configuration.
+-Legacy circuit-breaker keys in provider health: The admin health endpoint was still reading older provider-level circuit-breaker keys instead of the gateway's actual per-model keys, masking a healthy Gemini model behind stale failures from another model. Updated it to inspect configured provider-and-model buckets dynamically.
+-Eval runner URL and percentile mismatch on Render: The evaluation runner defaulted to multi-container DNS instead of localhost inside Render's single container—causing 100% connection errors while still falsely recording runs as completed—and passed decimal fractions (0.50 / 0.95) instead of whole percentages (50 / 95) to the percentile calculation. Fixed the internal gateway URL configuration, marked fully errored runs as failed, and corrected the percentile inputs.
+-Stale docs and cross-feature drift: Audits caught outdated documentation claims (wrong blocked-topic roles, cache bypass rules, older migration range, legacy circuit-breaker keys, and outdated load-test numbers), an unreferenced stray snippet, and a leftover mock-model placeholder in the admin interface. Also caught a contract mismatch where exposing already-redacted trace previews broke an older MCP test expecting preview text not to pass through verbatim.
 
 ## Further Documentation
 
