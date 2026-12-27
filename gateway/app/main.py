@@ -434,6 +434,7 @@ async def lifespan(app: FastAPI):
         embedder=embedder,
         ttl_seconds=settings.cache_ttl_seconds,
         similarity_threshold=settings.cache_similarity_threshold,
+        embed_timeout_ms=settings.embedding_timeout_ms,
     )
     app.state.redis = Redis.from_url(settings.redis_url, decode_responses=True)
     app.state.prompts = PromptRegistryClient(app.state.db_pool, app.state.redis)
@@ -1761,6 +1762,7 @@ async def chat_completions(request: Request):
                         schema_repair_attempted = False
                         schema_repaired = False
                         reasoning_retries = 0
+                        pending_cache_store: BackgroundTask | None = None
                         final_headers = dict(result.headers)
                         if isinstance(result.body, dict):
                             usage_dict = result.body.get("usage")
@@ -2080,7 +2082,8 @@ async def chat_completions(request: Request):
                                 and not schema_repair_attempted
                                 and is_cacheable_response(response_body)
                             ):
-                                await cache.store(
+                                pending_cache_store = BackgroundTask(
+                                    cache.store,
                                     team_id=team_id,
                                     scope_hash=scope_hash,
                                     cache_key=cache_key,
@@ -2213,7 +2216,14 @@ async def chat_completions(request: Request):
                                 trace_id=trace_id,
                                 attempts=attempts,
                             )
-                        return _with_headers(JSONResponse(status_code=result.status_code, content=response_body), resp_headers)
+                        return _with_headers(
+                            JSONResponse(
+                                status_code=result.status_code,
+                                content=response_body,
+                                background=pending_cache_store,
+                            ),
+                            resp_headers,
+                        )
 
                     if status_kind == "client_error":
                         # Non-retryable client error: never retry, never fall back, never trip CB.

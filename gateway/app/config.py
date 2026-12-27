@@ -40,7 +40,7 @@ class Settings(BaseSettings):
     embedding_provider: str = "local_hash"
     embedding_model: str = "gemini-embedding-001"
     embedding_dim: int = 768
-    embedding_timeout_ms: int = 3000
+    embedding_timeout_ms: int = 450
     embedding_base_url: str = "https://generativelanguage.googleapis.com"
     gemini_api_key: str = ""
     traces_enabled: bool = True

@@ -5,6 +5,7 @@ breaks chat completions. Prompt text and cached payloads are never logged.
 """
 
 from abc import ABC, abstractmethod
+import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass
 import hashlib
@@ -392,11 +393,13 @@ class ResponseCache:
         embedder: EmbeddingProvider | None = None,
         ttl_seconds: int = 3600,
         similarity_threshold: float = 0.95,
+        embed_timeout_ms: int = 450,
     ) -> None:
         self._db_pool = db_pool
         self._embedder = embedder or LocalHashEmbedder(dim=EXPECTED_EMBEDDING_DIM)
         self._ttl_seconds = max(1, int(ttl_seconds))
         self._similarity_threshold = float(similarity_threshold)
+        self._embed_timeout_s = max(0.05, int(embed_timeout_ms) / 1000.0)
 
     @property
     def embedder_id(self) -> str:
@@ -441,7 +444,10 @@ class ResponseCache:
                         model_id=str(exact_row["model_id"]),
                     )
 
-                vec = await self._embedder.aembed(normalize_messages_text(messages))
+                vec = await asyncio.wait_for(
+                    self._embedder.aembed(normalize_messages_text(messages)),
+                    timeout=self._embed_timeout_s,
+                )
                 if vec is None:
                     return None
                 vec_str = format_pgvector(vec)
@@ -498,7 +504,10 @@ class ResponseCache:
         if not is_cacheable_response(response_body):
             return
         try:
-            vec = await self._embedder.aembed(normalize_messages_text(messages))
+            vec = await asyncio.wait_for(
+                self._embedder.aembed(normalize_messages_text(messages)),
+                timeout=self._embed_timeout_s,
+            )
             vec_str = format_pgvector(vec) if vec is not None else None
             body_json = json.dumps(response_body)
             async with self._db_pool.acquire() as conn:
