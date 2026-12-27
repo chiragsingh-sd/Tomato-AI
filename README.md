@@ -286,32 +286,30 @@ Measured locally in Docker Compose mock mode (**not** run against Render Free) w
 
 ### Tools Used
 
--Gemini(chat)- Used for architecture planning, compliance audits, debugging , scoping task prompts,
-reviewing live verificiation results.
--Gemini Helium coding agent over Antigravity IDE- Reading the repo, drafting the code/migration/tests,running local docker compose and pytest checks, executing live verification scripts.
+- Gemini(chat)- Used for architecture planning, compliance audits, debugging , scoping task prompts, reviewing live verificiation results.
+- Gemini Helium coding agent over Antigravity IDE- Reading the repo, drafting the code/migration/tests,running local docker compose and pytest checks, executing live verification scripts.
 
 ### What AI Did
 
--Iterated along core services like FastAPI gateway, control plane, trace worker, shared redaction/pricing helpers, SQL migrations,executing live verification scripts, and updating documentation.
--Implemented multi-provider routing (Groq/Gemini), retries/fallback, Redis circuit breakers, RPM and INR budget enforcement, pgvector semantic caching, English + Hindi/Devanagari PII redaction, prompt registry + eval runner, A/B routing, shadow traffic, and the M8 refund-resolution agent
--Generated unit and Compose integration tests, added `--num-teams` to `scripts/load_test.py`, drafted `Caddyfile.render` / `Dockerfile.render` / `render/supervisor.py`, and synced `README.md` and `ARCHITECTURE.md`.
-
+- Iterated along core services like FastAPI gateway, control plane, trace worker, shared redaction/pricing helpers, SQL migrations,executing live verification scripts, and updating documentation.
+- Implemented multi-provider routing (Groq/Gemini), retries/fallback, Redis circuit breakers, RPM and INR budget enforcement, pgvector semantic caching, English + Hindi/Devanagari PII redaction, prompt registry + eval runner, A/B routing, shadow traffic, and the M8 refund-resolution agent
+- Generated unit and Compose integration tests, added `--num-teams` to `scripts/load_test.py`, drafted `Caddyfile.render` / `Dockerfile.render` / `render/supervisor.py`, and synced `README.md` and `ARCHITECTURE.md`.
 
 ### What I Did
 
--Defined requirements, architectural constraints, and stage-by-stage scope—keeping the optional MCP server scoped to local deployment to respect free-tier limits, enforcing refund business rules inside database transactions rather than trusting model output, and keeping public evaluation access capped by a strict daily budget.
--Handled manual checks and live operations directly—confirming the GitHub repository was public and created on time, verifying live health checks and root redirects in an incognito window, setting up uptime monitoring, clearing an exposed configuration value, and rotating the live admin credential on Render.
--Enforced honest reporting instead of masking misses—keeping the real load-test gap above the under-50 ms p95 target, highlighting single-team versus multi-team database contention, and clearly separating live-deployed features from local-only ones.
--Directed targeted fixes whenever audits or live checks surfaced bugs, requiring regression tests and live verification before accepting changes.
+- Defined requirements, architectural constraints, and stage-by-stage scope—keeping the optional MCP server scoped to local deployment to respect free-tier limits, enforcing refund business rules inside database transactions rather than trusting model output, and keeping public evaluation access capped by a strict daily budget.
+- Handled manual checks and live operations directly—confirming the GitHub repository was public and created on time, verifying live health checks and root redirects in an incognito window, setting up uptime monitoring, clearing an exposed configuration value, and rotating the live admin credential on Render.
+- Enforced honest reporting instead of masking misses—keeping the real load-test gap above the under-50 ms p95 target, highlighting single-team versus multi-team database contention, and clearly separating live-deployed features from local-only ones.
+- Directed targeted fixes whenever audits or live checks surfaced bugs, requiring regression tests and live verification before accepting changes.
 
 ### Defects AI Introduced That I Caught
 
--Silent trace drops after adding session tracking: Adding a session identifier shifted the database parameter positions in the trace worker, leaving a JSON type cast on the wrong column (the response preview instead of the redaction counts). Four out of five non-JSON turns during a live refund-agent run failed to insert and were silently dropped. Caught it during live session-trace verification, fixed the cast alignment, and added a regression test so all five turns linked cleanly.
--Pre-staged secret swept into a commit: A real admin key sitting pre-staged in the example environment template was swept in and pushed during an automated commit. Caught it immediately, cleared the template value, rotated the live admin key on Render (confirming the old key returned 401), and scrubbed the secret across the full Git history so zero hits remained.
--Duplicate routes and broken root redirect: Duplicate proxy blocks left the root URL returning an empty 200 response instead of redirecting to the dashboard, and seven A/B and shadow routing endpoints were registered twice verbatim in the control plane (63 registrations for 56 unique endpoints). Caught both during route and proxy audits, deduplicated them, and validated the cleaned proxy configuration.
--Legacy circuit-breaker keys in provider health: The admin health endpoint was still reading older provider-level circuit-breaker keys instead of the gateway's actual per-model keys, masking a healthy Gemini model behind stale failures from another model. Updated it to inspect configured provider-and-model buckets dynamically.
--Eval runner URL and percentile mismatch on Render: The evaluation runner defaulted to multi-container DNS instead of localhost inside Render's single container—causing 100% connection errors while still falsely recording runs as completed—and passed decimal fractions (0.50 / 0.95) instead of whole percentages (50 / 95) to the percentile calculation. Fixed the internal gateway URL configuration, marked fully errored runs as failed, and corrected the percentile inputs.
--Stale docs and cross-feature drift: Audits caught outdated documentation claims (wrong blocked-topic roles, cache bypass rules, older migration range, legacy circuit-breaker keys, and outdated load-test numbers), an unreferenced stray snippet, and a leftover mock-model placeholder in the admin interface. Also caught a contract mismatch where exposing already-redacted trace previews broke an older MCP test expecting preview text not to pass through verbatim.
+- **Silent trace drops after adding session tracking:** Adding a session identifier shifted the database parameter positions in the trace worker, leaving a JSON type cast on the wrong column (the response preview instead of the redaction counts). Four out of five non-JSON turns during a live refund-agent run failed to insert and were silently dropped. Caught it during live session-trace verification, fixed the cast alignment, and added a regression test so all five turns linked cleanly.
+- **Pre-staged secret swept into a commit:** A real admin key sitting pre-staged in the example environment template was swept in and pushed during an automated commit. Caught it immediately, cleared the template value, rotated the live admin key on Render (confirming the old key returned 401), and scrubbed the secret across the full Git history so zero hits remained.
+- **Duplicate routes and broken root redirect:** Duplicate proxy blocks left the root URL returning an empty 200 response instead of redirecting to the dashboard, and seven A/B and shadow routing endpoints were registered twice verbatim in the control plane (63 registrations for 56 unique endpoints). Caught both during route and proxy audits, deduplicated them, and validated the cleaned proxy configuration.
+- **Legacy circuit-breaker keys in provider health:** The admin health endpoint was still reading older provider-level circuit-breaker keys instead of the gateway's actual per-model keys, masking a healthy Gemini model behind stale failures from another model. Updated it to inspect configured provider-and-model buckets dynamically.
+- **Eval runner URL and percentile mismatch on Render:** The evaluation runner defaulted to multi-container DNS instead of localhost inside Render's single container—causing 100% connection errors while still falsely recording runs as completed—and passed decimal fractions (0.50 / 0.95) instead of whole percentages (50 / 95) to the percentile calculation. Fixed the internal gateway URL configuration, marked fully errored runs as failed, and corrected the percentile inputs.
+- **Stale docs and cross-feature drift:** Audits caught outdated documentation claims (wrong blocked-topic roles, cache bypass rules, older migration range, legacy circuit-breaker keys, and outdated load-test numbers), an unreferenced stray snippet, and a leftover mock-model placeholder in the admin interface. Also caught a contract mismatch where exposing already-redacted trace previews broke an older MCP test expecting preview text not to pass through verbatim.
 
 ## Further Documentation
 
