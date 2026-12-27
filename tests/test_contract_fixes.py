@@ -384,7 +384,7 @@ def test_chaos_skip_does_not_consume_half_open_probe():
     assert _redis("EXISTS", "cb:mock-a:probe") == "0"
     assert httpx.get(f"{BASE_URL}/api/eval/providers/health", timeout=10.0).json()["providers"]["mock-a"]["state"] == "half_open"
 
-    # Next normal request gets the probe, hits mock-a, and closes the breaker
+    # Next normal requests consume half-open probes (CB_HALF_OPEN_SUCCESS_THRESHOLD=2) and close the breaker
     probe = httpx.post(
         f"{BASE_URL}/v1/chat/completions",
         headers={"Authorization": f"Bearer {api_key}"},
@@ -393,6 +393,16 @@ def test_chaos_skip_does_not_consume_half_open_probe():
     )
     assert probe.status_code == 200, probe.text
     assert probe.headers.get("x-tomato-provider") == "mock-a"
+    assert httpx.get(f"{BASE_URL}/api/eval/providers/health", timeout=10.0).json()["providers"]["mock-a"]["state"] == "half_open"
+
+    probe2 = httpx.post(
+        f"{BASE_URL}/v1/chat/completions",
+        headers={"Authorization": f"Bearer {api_key}"},
+        json={"model": "auto", "messages": [{"role": "user", "content": "second probe to close breaker"}]},
+        timeout=10.0,
+    )
+    assert probe2.status_code == 200, probe2.text
+    assert probe2.headers.get("x-tomato-provider") == "mock-a"
     assert httpx.get(f"{BASE_URL}/api/eval/providers/health", timeout=10.0).json()["providers"]["mock-a"]["state"] == "closed"
 
 

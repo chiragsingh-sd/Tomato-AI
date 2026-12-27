@@ -270,8 +270,12 @@ def test_non_stream_and_stream_usage_ledger_and_thinking_tokens():
     assert r1.status_code == 200
     u1 = r1.json()["usage"]
     t1 = extract_billable_tokens(u1)
+    # _sanitize_usage() folds Gemini-style hidden thinking tokens into completion_tokens
+    # so OpenAI-compat invariant prompt_tokens + completion_tokens == total_tokens holds without double billing.
+    assert u1["prompt_tokens"] + u1["completion_tokens"] == u1["total_tokens"]
     assert t1.reasoning_tokens == 50
-    assert t1.billable_output_tokens == t1.visible_completion_tokens + 50
+    assert t1.billable_output_tokens == 54
+    assert t1.total_tokens == t1.prompt_tokens + t1.billable_output_tokens
     expected_usd_1 = calculate_cost_usd(u1, TEST_IN_RATE, TEST_OUT_RATE)
     expected_inr_1 = usd_to_inr(expected_usd_1, USD_TO_INR_RATE)
 

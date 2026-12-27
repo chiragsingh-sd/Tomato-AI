@@ -284,7 +284,16 @@ def test_circuit_breaker_lifecycle_and_atomic_half_open_probe():
     assert providers_hit.count("mock-b") == 2
     assert any("cb_probe_busy" in (r.headers.get("x-tomato-attempts") or "") for r in results)
 
-    # Probe succeeded -> CB is closed again; next request hits mock-a directly.
+    # 1st probe succeeded -> stays half_open until CB_HALF_OPEN_SUCCESS_THRESHOLD=2.
+    assert _get_health()["mock-a"]["state"] == "half_open"
+    probe2 = httpx.post(
+        f"{BASE_URL}/v1/chat/completions",
+        headers={"Authorization": f"Bearer {api_key}"},
+        json={"model": "auto", "messages": [{"role": "user", "content": "second half open probe"}]},
+        timeout=10.0,
+    )
+    assert probe2.status_code == 200
+    assert probe2.headers.get("x-tomato-provider") == "mock-a"
     assert _get_health()["mock-a"]["state"] == "closed"
     after = httpx.post(
         f"{BASE_URL}/v1/chat/completions",
@@ -566,6 +575,18 @@ def test_client_error_on_half_open_probe_releases_probe_lock():
     assert good_probe.status_code == 200
     assert good_probe.headers.get("x-tomato-provider") == "mock-a"
     assert "cb_probe_busy" not in (good_probe.headers.get("x-tomato-attempts") or "")
+    assert _get_health()["mock-a"]["state"] == "half_open"
+
+    # Second consecutive probe closes the breaker (CB_HALF_OPEN_SUCCESS_THRESHOLD=2).
+    good_probe_2 = httpx.post(
+        f"{BASE_URL}/v1/chat/completions",
+        headers={"Authorization": f"Bearer {api_key}"},
+        json={"model": "auto", "messages": [{"role": "user", "content": "good probe 2"}]},
+        timeout=10.0,
+    )
+    assert good_probe_2.status_code == 200
+    assert good_probe_2.headers.get("x-tomato-provider") == "mock-a"
+    assert "cb_probe_busy" not in (good_probe_2.headers.get("x-tomato-attempts") or "")
     assert _get_health()["mock-a"]["state"] == "closed"
 
 

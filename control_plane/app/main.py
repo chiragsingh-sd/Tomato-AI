@@ -2891,23 +2891,15 @@ async def reset_providers_health(request: Request) -> dict[str, str]:
     _require_test_eval_routes(request)
     redis: Redis = request.app.state.redis
     keys_to_delete: list[str] = []
-    for p in request.app.state.providers:
-        name = p.name
-        keys_to_delete.extend(
-            [
-                f"cb:{name}:state",
-                f"cb:{name}:failures",
-                f"cb:{name}:open_until",
-                f"cb:{name}:probe",
-                f"rl:{name}:cooldown_until",
-            ]
-        )
+    for pattern in ("cb:*", "rl:*", "lat:ewma:*"):
+        keys_to_delete.extend([k async for k in redis.scan_iter(match=pattern)])
     if keys_to_delete:
         await redis.delete(*keys_to_delete)
-    ewma_keys = [k async for k in redis.scan_iter(match="lat:ewma:*")]
-    if ewma_keys:
-        await redis.delete(*ewma_keys)
-    logger.info("eval.providers.health.reset count=%s", len(request.app.state.providers))
+    logger.info(
+        "eval.providers.health.reset count=%s deleted_keys=%s",
+        len(request.app.state.providers),
+        len(keys_to_delete),
+    )
     return {"status": "ok"}
 
 

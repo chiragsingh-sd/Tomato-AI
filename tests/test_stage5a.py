@@ -156,7 +156,14 @@ def test_exact_cache_hit_zero_upstream_zero_spend_and_hit_count():
     assert r2.headers.get("x-tomato-fallback") == "false"
     assert r2.headers.get("x-tomato-attempts") == "cache"
     assert r2.headers.get("x-tomato-trace-id") != trace_1
-    assert r2.json() == r1.json()
+    r1_json = r1.json()
+    r2_json = r2.json()
+    assert {k: v for k, v in r2_json.items() if k != "x_tomato"} == {
+        k: v for k, v in r1_json.items() if k != "x_tomato"
+    }
+    assert r1_json["x_tomato"]["cache"] == "MISS"
+    assert r2_json["x_tomato"]["cache"] == "HIT"
+    assert r2_json["x_tomato"]["attempts"] == ["cache"]
     assert _get_mock_stats("mock-a")["requests_total"] - a_before == 1
     usage_after_2 = _get_team_usage(tid)
     assert usage_after_2["ledger_count"] == 1
@@ -216,17 +223,32 @@ def test_cache_isolation_team_model_params_and_policy_edit():
         },
         timeout=10.0,
     )
+    # Policy edit invalidates stale entry because candidate chain is in scope_hash.
+    # Use X-Tomato-Allow-Fallback: false first to confirm [mock-a] differs from expanded auto [mock-a, mock-b].
+    rp_strict = httpx.post(
+        f"{BASE_URL}/v1/chat/completions",
+        headers={
+            "Authorization": f"Bearer {key_a}",
+            "X-Tomato-Policy": "cache-pol",
+            "X-Tomato-Allow-Fallback": "false",
+        },
+        json=payload,
+        timeout=10.0,
+    )
+    assert rp_strict.headers.get("x-tomato-cache") == "MISS"
+
+    pol_payload = {"model": "auto", "messages": [{"role": "user", "content": "policy edit isolation message"}]}
     rp1 = httpx.post(
         f"{BASE_URL}/v1/chat/completions",
         headers={"Authorization": f"Bearer {key_a}", "X-Tomato-Policy": "cache-pol"},
-        json=payload,
+        json=pol_payload,
         timeout=10.0,
     )
     assert rp1.headers.get("x-tomato-cache") == "MISS"
     rp2 = httpx.post(
         f"{BASE_URL}/v1/chat/completions",
         headers={"Authorization": f"Bearer {key_a}", "X-Tomato-Policy": "cache-pol"},
-        json=payload,
+        json=pol_payload,
         timeout=10.0,
     )
     assert rp2.headers.get("x-tomato-cache") == "HIT"
@@ -243,7 +265,7 @@ def test_cache_isolation_team_model_params_and_policy_edit():
     rp3 = httpx.post(
         f"{BASE_URL}/v1/chat/completions",
         headers={"Authorization": f"Bearer {key_a}", "X-Tomato-Policy": "cache-pol"},
-        json=payload,
+        json=pol_payload,
         timeout=10.0,
     )
     assert rp3.headers.get("x-tomato-cache") == "MISS"
