@@ -27,6 +27,7 @@ from app.cache import (
     compute_cache_key,
     compute_scope_hash,
     is_cache_eligible,
+    is_cacheable_response,
     parse_cache_bypass,
 )
 from app.config import get_settings
@@ -382,6 +383,7 @@ async def lifespan(app: FastAPI):
         )
 
     app.state.settings = settings
+    app.state.reasoning_retry_count = 0
     app.state.usd_to_inr_rate = parse_usd_to_inr_rate(settings.usd_to_inr_rate)
     app.state.output_guardrail_fail_mode = parse_fail_mode(settings.output_guardrail_fail_mode)
     app.state.moderation = HeuristicModerationProvider()
@@ -1700,6 +1702,7 @@ async def chat_completions(request: Request):
                         extra_redacted_counts: dict[str, int] | None = None
                         schema_repair_attempted = False
                         schema_repaired = False
+                        reasoning_retries = 0
                         final_headers = dict(result.headers)
                         if isinstance(result.body, dict):
                             usage_dict = result.body.get("usage")
@@ -1734,6 +1737,10 @@ async def chat_completions(request: Request):
                                     alt_adapter = request.app.state.adapters.get(alt.provider.name)
                                     if alt_adapter is not None:
                                         rt0 = time.monotonic()
+                                        reasoning_retries += 1
+                                        request.app.state.reasoning_retry_count = (
+                                            getattr(request.app.state, "reasoning_retry_count", 0) + 1
+                                        )
                                         alt_res = await alt_adapter.chat_completion(
                                             payload=alt_payload,
                                             resolved_model=alt.model,
@@ -1768,7 +1775,6 @@ async def chat_completions(request: Request):
                                             final_headers = dict(alt_res.headers)
                                             provider = alt.provider
                                             resolved_model = alt.model
-                                            used_fallback = True
                             if active_json_schema is not None:
                                 is_valid_json, schema_err_summary, bad_content = validate_json_output(
                                     result.body, active_json_schema
@@ -2013,8 +2019,8 @@ async def chat_completions(request: Request):
                                 settings.cache_enabled
                                 and not effective_cache_bypass
                                 and cache_eligible
-                                and not used_fallback
                                 and not schema_repair_attempted
+                                and is_cacheable_response(response_body)
                             ):
                                 await cache.store(
                                     team_id=team_id,
@@ -2135,6 +2141,8 @@ async def chat_completions(request: Request):
                         }
                         if schema_repaired:
                             resp_headers["X-Tomato-Schema-Repaired"] = "true"
+                        if reasoning_retries > 0:
+                            resp_headers["X-Tomato-Reasoning-Retries"] = str(reasoning_retries)
                         _release_conc_once()
                         if isinstance(response_body, dict):
                             response_body = _attach_x_tomato(

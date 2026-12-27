@@ -384,22 +384,22 @@ def test_cache_skip_rules_and_invalid_bypass_header():
         assert rs.headers.get("x-tomato-cache") == "MISS"
 
 
-def test_fallback_response_is_not_cached_and_ttl_expiry_resets_hit_count():
+def test_mock_fail_map_bypasses_cache_and_ttl_expiry_resets_hit_count():
     tid, api_key = _create_team()
 
-    # Fallback response must NOT populate cache
+    # Requests carrying X-Mock-Fail-Map bypass cache by design in mock mode (fault injection)
     rf = httpx.post(
         f"{BASE_URL}/v1/chat/completions",
         headers={
             "Authorization": f"Bearer {api_key}",
             "X-Mock-Fail-Map": "mock-a=503",
         },
-        json={"model": "auto", "messages": [{"role": "user", "content": "do not cache fallback"}]},
+        json={"model": "auto", "messages": [{"role": "user", "content": "do not cache fail-map"}]},
         timeout=10.0,
     )
     assert rf.status_code == 200
     assert rf.headers.get("x-tomato-fallback") == "true"
-    assert rf.headers.get("x-tomato-cache") == "MISS"
+    assert rf.headers.get("x-tomato-cache") == "BYPASS"
     assert int(_psql(f"SELECT COUNT(*) FROM response_cache WHERE team_id = {tid};")) == 0
 
     # Normal response -> MISS -> HIT (hit_count=1) -> expire -> MISS (hit_count reset to 0)

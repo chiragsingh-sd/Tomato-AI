@@ -324,6 +324,23 @@ def has_tool_calls(response_body: dict[str, Any]) -> bool:
     return False
 
 
+def is_cacheable_response(response_body: Any) -> bool:
+    """Only cache complete, non-empty, finish_reason='stop' responses without tool calls."""
+    if not isinstance(response_body, dict) or has_tool_calls(response_body):
+        return False
+    choices = response_body.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return False
+    ch0 = choices[0]
+    if not isinstance(ch0, dict) or ch0.get("finish_reason") != "stop":
+        return False
+    msg = ch0.get("message")
+    if not isinstance(msg, dict):
+        return False
+    content = msg.get("content")
+    return isinstance(content, str) and bool(content.strip())
+
+
 def extract_entity_tokens(messages: Any) -> list[str]:
     """Extract sorted unique alphanumeric/numeric IDs (e.g. ORD-1001) so changed IDs never semantic-hit."""
     text = normalize_messages_text(messages).lower()
@@ -478,7 +495,7 @@ class ResponseCache:
         prompt_tokens: int,
         billable_output_tokens: int,
     ) -> None:
-        if not isinstance(response_body, dict) or has_tool_calls(response_body):
+        if not is_cacheable_response(response_body):
             return
         try:
             vec = await self._embedder.aembed(normalize_messages_text(messages))
