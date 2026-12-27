@@ -970,11 +970,14 @@ async def chat_completions(request: Request):
     trace_id = str(uuid.uuid4())
     session_id = sanitize_session_id(request.headers.get("x-tomato-session-id"))
     req_start = time.monotonic()
+    phase_ms: dict[str, float] = {"auth": 0.0, "rl": 0.0, "redact": 0.0, "reserve": 0.0, "cache": 0.0, "post": 0.0}
     settings = request.app.state.settings
     cb: CircuitBreakerStore = request.app.state.cb
     tracer: TraceEmitter = request.app.state.tracer
 
+    _t_auth = time.perf_counter()
     team, auth_error = await _authenticate(request)
+    phase_ms["auth"] = (time.perf_counter() - _t_auth) * 1000.0
     if auth_error is not None or team is None:
         return _with_headers(auth_error, _tomato_headers(trace_id))
     team_id = team.team_id
@@ -1125,9 +1128,11 @@ async def chat_completions(request: Request):
 
     # Check order: RPM (per key) -> blocked_topics -> redact PII -> budget (before any upstream call).
     rate_limiter: RateLimiter = request.app.state.rate_limiter
+    _t_rl = time.perf_counter()
     allowed, retry_after_s, rl_remaining, rl_reset_s = await rate_limiter.check_rpm_with_info(
         team.key_id, team.rpm
     )
+    phase_ms["rl"] = (time.perf_counter() - _t_rl) * 1000.0
     rl_headers: dict[str, str] = {}
     if team.rpm is not None:
         rl_headers = {
@@ -1194,7 +1199,9 @@ async def chat_completions(request: Request):
 
     # Redact PII/secrets across EVERY message (including tool results & tool call args)
     # BEFORE anything leaves the gateway (providers, cache, embeddings, logs, traces).
+    _t_red = time.perf_counter()
     redacted_messages, input_redacted_counts = redact_messages(payload.get("messages"))
+    phase_ms["redact"] = (time.perf_counter() - _t_red) * 1000.0
     if input_redacted_counts:
         payload = {**payload, "messages": redacted_messages}
         raw_prompt_text = extract_prompt_text(payload.get("messages"))
@@ -1442,6 +1449,7 @@ async def chat_completions(request: Request):
     reserved_tokens = 0
     reservation_closed = True
     if team.budget_inr is not None or team.token_budget is not None:
+        _t_res = time.perf_counter()
         est_inr, est_tokens = await _estimate_reservation(
             request.app.state.db_pool,
             request.app.state.usd_to_inr_rate,
@@ -1457,6 +1465,7 @@ async def chat_completions(request: Request):
             reserved_inr,
             reserved_tokens,
         )
+        phase_ms["reserve"] = (time.perf_counter() - _t_res) * 1000.0
         if not admitted:
             err_code = reject_code or "budget_exceeded"
             err_msg = (
@@ -1510,7 +1519,9 @@ async def chat_completions(request: Request):
 
         # Cache check runs strictly AFTER RPM -> blocked_topics -> redact -> daily cap -> budget reservation.
         if settings.cache_enabled and not effective_cache_bypass and cache_eligible:
+            _t_cache = time.perf_counter()
             hit = await cache.lookup(team_id, scope_hash, cache_key, payload.get("messages"))
+            phase_ms["cache"] = (time.perf_counter() - _t_cache) * 1000.0
             if hit is not None:
                 await _release_once()
                 logger.info(
@@ -1589,9 +1600,11 @@ async def chat_completions(request: Request):
 
         def _timing_headers(total_ms_val: int) -> dict[str, str]:
             oh = max(0, total_ms_val - upstream_ms - queue_wait_ms)
+            phase_hdr = ",".join(f"{k}={phase_ms[k]:.2f}" for k in ("auth", "rl", "redact", "reserve", "cache", "post"))
             return {
                 "X-Tomato-Queue-Wait-Ms": str(queue_wait_ms),
                 "X-Tomato-Overhead-Ms": str(oh),
+                "X-Tomato-Phase-Ms": phase_hdr,
             }
 
         idx_sched = 0
@@ -1734,6 +1747,7 @@ async def chat_completions(request: Request):
                     status_kind = classify_status(result.status_code)
 
                     if status_kind == "ok":
+                        _t_post = time.perf_counter()
                         cb_state = await cb.record_success(provider.name, is_probe=is_probe, model=resolved_model)
                         await request.app.state.latency_tracker.record(provider.name, resolved_model, latency_ms)
                         attempts.append(f"{provider.name}:{result.status_code}")
@@ -2169,6 +2183,7 @@ async def chat_completions(request: Request):
                                 _SHADOW_TASKS.add(task)
                                 task.add_done_callback(_SHADOW_TASKS.discard)
 
+                        phase_ms["post"] = max(0.0, (time.perf_counter() - _t_post) * 1000.0)
                         resp_headers = {
                             **_tomato_headers(
                                 trace_id,
