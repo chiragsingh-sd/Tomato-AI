@@ -223,7 +223,16 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                 cleaned_messages.append(msg)
             prepared["messages"] = cleaned_messages
 
-        if self.provider.inject_missing_thought_signature and isinstance(prepared.get("messages"), list):
+        is_gemini_target = (
+            "gemini" in self.provider.name.lower()
+            or "generativelanguage.googleapis.com" in self.provider.url.lower()
+        )
+        if (
+            self.provider.inject_missing_thought_signature
+            and not self.provider.strip_tool_call_extra_content
+            and is_gemini_target
+            and isinstance(prepared.get("messages"), list)
+        ):
             cleaned_messages = []
             for msg in prepared["messages"]:
                 if isinstance(msg, dict) and isinstance(msg.get("tool_calls"), list):

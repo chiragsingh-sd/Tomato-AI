@@ -280,6 +280,37 @@ def _attach_x_tomato(
     return clean
 
 
+def _validate_tool_message_sequence(messages: Any) -> str | None:
+    """Reject orphan role='tool' messages that lack a preceding assistant tool_calls block."""
+    if not isinstance(messages, list):
+        return None
+    pending_ids: set[str] | None = None
+    saw_tool_calls = False
+    for idx, msg in enumerate(messages):
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        if role == "assistant" and isinstance(msg.get("tool_calls"), list) and msg["tool_calls"]:
+            saw_tool_calls = True
+            ids = {
+                str(tc["id"]).strip()
+                for tc in msg["tool_calls"]
+                if isinstance(tc, dict) and isinstance(tc.get("id"), str) and str(tc["id"]).strip()
+            }
+            pending_ids = ids if ids else None
+            continue
+        if role == "tool":
+            if not saw_tool_calls:
+                return f"Message at index {idx} has role 'tool' without a preceding assistant message containing 'tool_calls'."
+            tc_id = msg.get("tool_call_id")
+            if pending_ids is not None and isinstance(tc_id, str) and tc_id.strip() and tc_id.strip() not in pending_ids:
+                return f"Message at index {idx} has role 'tool' with 'tool_call_id' that does not match a preceding assistant tool call."
+            continue
+        saw_tool_calls = False
+        pending_ids = None
+    return None
+
+
 def _is_empty_reasoning_length(body: Any) -> bool:
     if not isinstance(body, dict):
         return False
@@ -1001,6 +1032,19 @@ async def chat_completions(request: Request):
     if not isinstance(raw_stream, bool):
         return _with_headers(
             openai_error(400, "'stream' must be a boolean.", error_type="invalid_request_error", param="stream"),
+            _tomato_headers(trace_id),
+        )
+
+    tool_seq_err = _validate_tool_message_sequence(payload.get("messages"))
+    if tool_seq_err is not None:
+        return _with_headers(
+            openai_error(
+                status_code=400,
+                message=tool_seq_err,
+                error_type="invalid_request_error",
+                param="messages",
+                code="invalid_tool_message_sequence",
+            ),
             _tomato_headers(trace_id),
         )
 
